@@ -1,5 +1,9 @@
 # Mudanças do modkit
 
+## 0.2.6 — 2026-11-30
+
+- Inventário com cursor (protocolo 109): actions.down/over/up/outside, grade 300..309, onDrag/onRelease em ctx.screens.client
+
 ## 0.2.5 — 2026-11-24
 
 - ctx.client.media: devices()/onDevicesChange(), gain e monitor com setGain/setMonitor ao vivo, as tres limpezas do navegador como opcao, openedDeviceId() e capabilities().pipeline (processor | worklet, por causa do Firefox). action.keys() passa a responder a tecla que o jogador escolheu. O volume de UM stream de audio vai a 400%.

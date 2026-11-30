@@ -223,6 +223,12 @@ export interface WorldApi {
   /** A hora do dia agora, de 0 a `dayLength` (ms). */
   timeOfDay(): number;
   /**
+   * O contador de dias DESTE mundo: 0 no primeiro nascer do sol, sobe a cada volta do relógio, guardado no save
+   * (é o mesmo número que o céu do navegador recebe como `s.day`, e o `setTimeOfDay` não o muda). Quem precisa do
+   * relógio inteiro — fase da lua, órbita, estação do ano — lê `day() + timeOfDay() / dayLength`.
+   */
+  day(): number;
+  /**
    * Muda a hora do dia (ms) e avisa os jogadores DESTE mundo. O relógio de cada dimensão é independente: mudar o do Overworld não mexe no
    * da sua dimensão (e vice-versa). Para sincronizar, chame `setTimeOfDay` em cada mundo (`world.timeOfDay()` de um, `setTimeOfDay` do outro).
    * A hora muda, o contador de dias (`s.day` do céu) não.
@@ -3690,12 +3696,12 @@ export type ScreenControl =
   | { id: string; kind: 'graph'; label: string; hint?: string | string[]; series: { label: string; color: string; min: number; max: number; unit?: string }[]; seconds?: number };
 /** Os valores de uma tela de controle por `id`. Um campo que muda aceita também `{ value, disabled?, note? }` (cinza e/ou uma linha embaixo). */
 export type ScreenControlState = Record<string, unknown>;
-/** O que a tela do navegador recebe em `frame.data`: os mesmos dados da tela de inventário do jogo (`stack(idx)`, `actions`, `chest()`...) mais `screen`. */
+/** O que a tela do navegador recebe em `frame.data`: os mesmos dados da tela de inventário do jogo (`stack(idx)`, `held()` = o cursor do servidor, `actions.down(idx, button, shift)` / `over(idx)` / `up()` / `outside(button)` para clicar e arrastar como no Minecraft, `chest()`...) mais `screen`. A grade de crafting do jogador é `300..308` e o resultado `309` (protocolo 109). */
 export interface ScreensApi {
   /** Registra a tela dos dois lados (cliente e servidor), com o nome `seumod:path`. Devolve o nome completo. */
   register(path: string, screen: ScreenHandlerType): FullName;
   /** A tela do navegador do tipo `path` do seu mod: uma classe com `draw(ctx, frame)`, `onPointer(e)`, `onKey(e)` (ou uma instância). Sem ela o motor desenha uma tela padrão com a grade dos slots, as barras e o inventário do jogador. */
-  client(path: string, screen: (new () => { draw(ctx: CanvasRenderingContext2D, frame: unknown): void; onPointer?(e: unknown): boolean | void; onKey?(e: unknown): boolean | void }) | { draw(ctx: CanvasRenderingContext2D, frame: unknown): void }): void;
+  client(path: string, screen: (new () => { draw(ctx: CanvasRenderingContext2D, frame: unknown): void; onPointer?(e: unknown): boolean | void; onDrag?(e: unknown): boolean | void; onRelease?(e: unknown): boolean | void; onKey?(e: unknown): boolean | void }) | { draw(ctx: CanvasRenderingContext2D, frame: unknown): void }): void;
   /** Uma estação de crafting sem tela, só amarrada a um bloco (a fornalha do jogo). */
   station(name: string, opts?: { block?: FullName }): void;
   /**
