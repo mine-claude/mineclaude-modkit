@@ -1,5 +1,9 @@
 # Mudanças do modkit
 
+## 0.2.7 — 2026-12-01
+
+- Liquidos por quantidade (world.liquidAt/addLiquid/takeLiquid, fluido com puddle e viscosity), interface por ancoras (ctx.ui.gui.anchored e place), mapa (ctx.client.surfaceAt, surfaceArea, worldKey; topBlock com liquid e floor; player com color), menus em pixel com onDrag e onRelease
+
 ## 0.2.6 — 2026-11-30
 
 - Inventário com cursor (protocolo 109): actions.down/over/up/outside, grade 300..309, onDrag/onRelease em ctx.screens.client

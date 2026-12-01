@@ -268,6 +268,22 @@ export interface WorldApi {
   isOccupied(pos: Pos, name?: ItemName): boolean;
   /** `true` se colocou, `false` se fora do mundo/não carregado. Avisa os jogadores. Nome desconhecido ou bloco interno (`mineclaude:unknown`) lança. */
   setBlock(pos: Pos, name: ItemName, properties?: Record<string, StateValue>): boolean;
+  /**
+   * LÍQUIDOS POR QUANTIDADE (um bloco comporta 1000 ml). O que a célula guarda: `{ fluid: 'mod:fluido', ml }`, ou `null`
+   * (sem líquido, fora do mundo). Com o modificador de mundo "Líquidos reais" desligado, um líquido só existe em blocos
+   * inteiros: uma fonte vale 1000 e uma corrente a fração do nível dela.
+   */
+  liquidAt(pos: Pos): { fluid: FullName; ml: number } | null;
+  /**
+   * Despeja até `ml` (inteiro 1..1000) de um fluido na célula (ar, ou o mesmo fluido com espaço). Devolve os ml que
+   * entraram. Com "Líquidos reais" desligado, despejar numa célula vazia põe uma fonte inteira (devolve 1000).
+   */
+  addLiquid(pos: Pos, fluid: FullName, ml: number): number;
+  /**
+   * Tira até `ml` (inteiro 1..1000) da célula. Devolve `{ fluid, ml }` com o que saiu (pode ser menos que o pedido), ou
+   * `null` se não há líquido. Com "Líquidos reais" desligado só sai uma fonte inteira (`ml` 1000).
+   */
+  takeLiquid(pos: Pos, ml: number): { fluid: FullName; ml: number } | null;
   getBlockState(pos: Pos): BlockState | null;
   setBlockState(pos: Pos, partial: Record<string, StateValue>): boolean;
   /** O texto da placa nesta célula, ou `null` (não há placa, está fora do mundo ou o chunk não está carregado). */
@@ -4073,6 +4089,10 @@ export declare class MenuType {
   /** O menu DESENHADO EM PIXEL na camada de GUI: vira uma tela sob o id `menu:<id>`, com o kit em `f.ui`. O `dom` ao lado dele é o gêmeo em HTML do `?domui` e do celular. */
   draw?(ctx: CanvasRenderingContext2D, f: GuiMenuFrame): void;
   onPointer?(e: GuiPointerEvent & { host: MenuHost; menu: MenuId }): boolean | void;
+  /** Mover o mouse com um botão apertado desde um clique na tela (arrastar um mapa); `e.dx/dy` em pixels de GUI. */
+  onDrag?(e: GuiDragEvent & { host: MenuHost; menu: MenuId }): boolean | void;
+  /** Soltar esse botão. */
+  onRelease?(e: GuiPointerEvent & { host: MenuHost; menu: MenuId }): boolean | void;
   open?(e: MenuEvent): void;
   close?(e: MenuEvent): void;
   render?(e: MenuEvent): void;
@@ -5281,7 +5301,8 @@ export interface FluidDesc {
   /** Ticks (20/s) entre passos do fluxo. Padrão 5 (a água). */ tickRate?: number;
   /** Quantos blocos escorre para o lado a partir da fonte (1..7). Padrão 7. */ flowDistance?: number;
   /** Duas fontes vizinhas criam uma fonte nova (água). Padrão false. */ infinite?: boolean;
-  /** 0..0.95: fração da velocidade de andar que o fluido tira (a água é 0.45, o padrão). */ viscosity?: number;
+  /** 0..0.95: fração da velocidade de andar que o fluido tira (a água é 0.45, o padrão). Com os líquidos reais, também o ritmo: quanto mais viscoso, mais devagar escorre e se nivela. */ viscosity?: number;
+  /** 1..500 ml: a poça mais fina que o fluido deixa no chão plano com os líquidos reais (a água é 60, o padrão; um bloco comporta 1000). */ puddle?: number;
   /** Dá para nadar (subir/descer). Falso: o jogador afunda como no chão, só freado. Padrão true. */ swimmable?: boolean;
   /** Cabeça dentro gasta o ar do jogador. Padrão true. */ drowns?: boolean;
   /** Dano em pontos de vida por segundo a quem está dentro. Padrão 0. */ damage?: number;
@@ -7110,7 +7131,7 @@ export interface PausePageEvent {
   previous: unknown;
 }
 /** O que um menu aceita (`menu` e `menus.replace`): a mesma forma. `priority` e `exclusive` vão no 3º argumento (`GuiChainOpts`), não aqui; `kind` (modal, card, pregame) é do MENU: a primeira inscrição que o diz o fixa, e os seis do motor já têm o seu. */
-export type GuiMenuDesc = { kind?: 'modal' | 'card' | 'pregame'; dom?: string | GuiDomMenu; title?: string; draw?(ctx: CanvasRenderingContext2D, f: GuiMenuFrame): void; onPointer?(e: GuiPointerEvent & { host: MenuHost; menu: MenuId }): boolean | void; open?(e: MenuEvent): void; close?(e: MenuEvent): void; render?(e: MenuEvent): void; onKey?(e: MenuKeyEvent): boolean | void };
+export type GuiMenuDesc = { kind?: 'modal' | 'card' | 'pregame'; dom?: string | GuiDomMenu; title?: string; draw?(ctx: CanvasRenderingContext2D, f: GuiMenuFrame): void; onPointer?(e: GuiPointerEvent & { host: MenuHost; menu: MenuId }): boolean | void; onDrag?(e: GuiDragEvent & { host: MenuHost; menu: MenuId }): boolean | void; onRelease?(e: GuiPointerEvent & { host: MenuHost; menu: MenuId }): boolean | void; open?(e: MenuEvent): void; close?(e: MenuEvent): void; render?(e: MenuEvent): void; onKey?(e: MenuKeyEvent): boolean | void };
 /** Os menus que OUTRO mod declarou (o `guia` do jogo base, `outromod:loja`), pelo id completo (`ctx.ui.gui.menus`; o registro de menus). O irmão de `pausePages`. */
 export interface GuiMenusApi {
   /** Desenha este menu no lugar do que tem esse id (um dos seis do motor também), com o antigo em `e.previous`. Alcança o menu que OUTRO mod declarou: o id é `nome` (do jogo base) ou `outromod:nome`. O menu pode ainda não existir (o mod base registra depois de todo mod). Devolve o id. */
@@ -7151,7 +7172,52 @@ export interface GuiWidgetApi {
   /** Os ids registrados, sem os tirados. */
   ids(): string[];
 }
+/** Uma medida de âncora: pixels de GUI (um pixel de GUI = `frame.scale` pixels de tela) ou `'N%'` do pai naquele eixo. */
+export type GuiLength = number | `${number}%`;
+/**
+ * Onde uma caixa fica dentro do pai. Por eixo: duas margens esticam (`left` + `right`); margem + tamanho encosta naquela
+ * borda (`right` + `width`); só o tamanho centraliza (deslocado por `centerX` / `centerY`); só uma margem vai dela até a
+ * borda oposta; nada ocupa o pai inteiro. Dar as três do mesmo eixo é erro.
+ */
+export interface GuiAnchor { left?: GuiLength; right?: GuiLength; top?: GuiLength; bottom?: GuiLength; width?: GuiLength; height?: GuiLength; centerX?: GuiLength; centerY?: GuiLength }
+/** Uma caixa em pixels. */
+export interface GuiBox { x: number; y: number; w: number; h: number }
+/** Um nó de uma camada ancorada (`ctx.ui.gui.anchored`). Até 128 nós e 8 níveis por árvore. */
+export interface GuiAnchoredNode {
+  /** Nome do nó (único na árvore); chega no `rect.id` do `draw`. */
+  id?: string;
+  anchor?: GuiAnchor;
+  /** Os filhos em fila: `row` (lado a lado) ou `column` (um embaixo do outro). O tamanho de cada um na fila é o `width` / `height` da âncora dele; no outro eixo vale a âncora do filho. */
+  layout?: 'row' | 'column';
+  /** Espaço entre os filhos de uma fila, em pixels de GUI. */
+  gap?: number;
+  /** Margem interna: a caixa em que os filhos são dispostos. */
+  padding?: number | { left?: number; right?: number; top?: number; bottom?: number };
+  /** Numa fila: este filho divide o que sobra, com este peso. */
+  flex?: number;
+  /** Cor de fundo (CSS). */
+  background?: string;
+  /** Cor da borda de 1 pixel de GUI. */
+  border?: string;
+  /** Uma linha de texto na fonte do jogo, centrada na altura da caixa. */
+  text?: string | ((frame: GuiFrame) => string);
+  color?: string;
+  align?: 'left' | 'center' | 'right';
+  /** `false` = o nó e os filhos não são desenhados e não ocupam lugar na fila. */
+  visible?(frame: GuiFrame): boolean;
+  /** Desenho próprio, depois do fundo e do texto. `rect` em pixels de TELA, com `px` (a escala da GUI) e o `id` do nó. */
+  draw?(ctx: CanvasRenderingContext2D, rect: GuiBox & { px: number; id: string | null }, frame: GuiFrame): void;
+  children?: GuiAnchoredNode[];
+}
 export interface GuiApi {
+  /**
+   * Uma camada descrita por ÂNCORAS em vez de desenhada à mão: uma árvore de caixas, cada uma posicionada em relação ao pai,
+   * com filas (`layout`), fundo, borda, texto e um `draw` próprio opcional. A mesma descrição vale em qualquer tamanho de tela
+   * e escala de GUI. É uma camada como a de `layer` (conta no limite de 16 por mod; `priority` e `animates` iguais).
+   */
+  anchored(name: string, tree: GuiAnchoredNode, opts?: { priority?: number; animates?(): boolean }): void;
+  /** A caixa de uma âncora dentro de `parent`, para quem desenha à mão (a mesma regra das camadas ancoradas). Números inteiros. */
+  place(anchor: GuiAnchor | null | undefined, parent: GuiBox): GuiBox;
   /** Camada desenhada depois do HUD; maior prioridade por cima (-1000..1000). Até 16 por mod. Se lançar, é desligada. */
   layer(name: string, desc: { draw(ctx: CanvasRenderingContext2D, frame: GuiFrame): void; priority?: number; animates?(): boolean }): void;
   /** O HUD como lista ordenada de elementos com nome: insere antes/depois, embrulha e tira peças (o jogo registra as dele). */
@@ -7196,7 +7262,7 @@ export interface ServerUi {
   canvas(desc: CanvasUiDesc): never;
   panel(desc: PanelDesc): never;
   hud(desc: HudDesc): never;
-  gui: { menu(...a: unknown[]): never; pausePage(...a: unknown[]): never; pausePages: { replace(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never }; menus: { replace(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never; open(...a: unknown[]): never; close(...a: unknown[]): never }; layer(...a: unknown[]): never; screen(...a: unknown[]): never; theme(...a: unknown[]): never; hudPart(...a: unknown[]): never; font(...a: unknown[]): never; icon(...a: unknown[]): never; skin(...a: unknown[]): never; accent(...a: unknown[]): never; hudLayout(...a: unknown[]): never; screenEvents(...a: unknown[]): never; widgets(...a: unknown[]): never; widget: { (...a: unknown[]): never; modify(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never }; hud: { add(...a: unknown[]): never; addFirst(...a: unknown[]): never; addBefore(...a: unknown[]): never; addAfter(...a: unknown[]): never; replace(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never } };
+  gui: { menu(...a: unknown[]): never; pausePage(...a: unknown[]): never; pausePages: { replace(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never }; menus: { replace(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never; open(...a: unknown[]): never; close(...a: unknown[]): never }; layer(...a: unknown[]): never; anchored(...a: unknown[]): never; place(...a: unknown[]): never; screen(...a: unknown[]): never; theme(...a: unknown[]): never; hudPart(...a: unknown[]): never; font(...a: unknown[]): never; icon(...a: unknown[]): never; skin(...a: unknown[]): never; accent(...a: unknown[]): never; hudLayout(...a: unknown[]): never; screenEvents(...a: unknown[]): never; widgets(...a: unknown[]): never; widget: { (...a: unknown[]): never; modify(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never }; hud: { add(...a: unknown[]): never; addFirst(...a: unknown[]): never; addBefore(...a: unknown[]): never; addAfter(...a: unknown[]): never; replace(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never } };
 }
 
 // ---------------------------------------------------------------- ctx
@@ -7948,12 +8014,18 @@ export interface ServerModContext extends ModContextBase {
 export interface ClientKeyBinding { readonly name: string; readonly code: string; onPress(fn: () => void): void; /** true uma vez por aperto desde a última chamada */ wasPressed(): boolean; }
 export interface ClientView {
   /** `climb`: the local player's climbing state (docs/sdk-climbing.md). */
-  player(): { name: string; x: number; y: number; z: number; yaw: number; pitch: number; dimension: string; climb: 'none' | 'ledge' | 'mantle' | 'climb' } | null;
+  player(): { name: string; color: string; x: number; y: number; z: number; yaw: number; pitch: number; dimension: string; climb: 'none' | 'ledge' | 'mantle' | 'climb' } | null;
   /** O estado do jogador LOCAL que o HUD já mostra, só leitura (uma cópia nova a cada chamada); `null` fora de uma sessão. `armor` são os pontos de armadura; `air` e `maxAir` em segundos de fôlego; `selected` é o índice da barra (0..8); `hand` é o item na mão ou `null`; `target` é o que a mira aponta (o mais perto entre bloco, mob e jogador) ou `null`. */
   playerState(): { health: number; maxHealth: number; hunger: number; maxHunger: number; armor: number; air: number; maxAir: number; creative: boolean; selected: number; hand: { name: string | null; count: number } | null; target: { kind: 'block'; x: number; y: number; z: number; block: string | null } | { kind: 'mob'; id: number; type: string | null; distance: number } | { kind: 'player'; id: number; distance: number } | null } | null;
   getBlock(pos: { x: number; y: number; z: number }): string | null;
-  /** O bloco mais alto da coluna (pula ar, plantas e tochas), começando em `from`; null se não carregada. */
-  topBlock(x: number, z: number, from?: number): { y: number; block: string } | null;
+  /** O bloco mais alto da coluna (pula ar, plantas e tochas), começando em `from`; null se não carregada. Um líquido conta como topo (`liquid: true`) e então `floor` é o primeiro bloco embaixo dele que não é o líquido (até 32 de fundo; `null` mais fundo que isso). */
+  topBlock(x: number, z: number, from?: number): { y: number; block: string; liquid: boolean; floor?: { y: number; block: string } | null } | null;
+  /** A superfície que a coluna VAI ter, pelo gerador que o navegador roda, para uma coluna que não está carregada: `water` é o topo da água sobre o chão (ou `null` em terra). `null` quando a página não gera a dimensão (o servidor manda cada chunk inteiro). Sem árvores, estruturas ou construções: o chão que será, não o que é. */
+  surfaceAt(x: number, z: number): { y: number; block: string | null; water: number | null } | null;
+  /** O mesmo para uma ÁREA de `n` x `n` colunas (até 65), de `step` em `step` blocos a partir de (x0, z0), calculada num Worker do pipeline de chunks: um gerador frio numa região longe nunca trava o quadro. Promise de `{ n, step, y, water, block }` (`y`/`water` em linhas de `n`; `water` = -2147483648 em terra seca; `block` os nomes), ou de `null` se os Workers caíram; `null` na hora quando a página não tem Workers gerando (aí use `surfaceAt` dentro de um orçamento). */
+  surfaceArea(x0: number, z0: number, n: number, step?: number): Promise<{ n: number; step: number; y: Int32Array; water: Int32Array; block: (string | null)[] } | null> | null;
+  /** Uma chave curta e estável do mundo e da dimensão em que a página está (`'w' + 8 hex`), para guardar dados do mod por mundo (no localStorage); `null` fora de um mundo. */
+  worldKey(): string | null;
   /** A altura do chão (topo da colisão: laje 0,5, escada pelo degrau) na coluna do ponto (x, z), descendo de `y` até `depth` blocos (1..16, padrão 4); null se não carregada ou nada no caminho. Para pés que pisam no bloco de verdade. */
   groundBelow(x: number, y: number, z: number, depth?: number): number | null;
   /** Cor média do topo da textura do bloco, '#rrggbb'. */
