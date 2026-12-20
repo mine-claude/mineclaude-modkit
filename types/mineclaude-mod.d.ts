@@ -242,8 +242,10 @@ export interface WorldApi {
   placeBlockStructure(pos: Pos, name: ItemName, properties?: Record<string, StateValue>): boolean;
   setBlockStructureState(pos: Pos, partial: Record<string, StateValue>): boolean;
   removeBlockStructure(pos: Pos): boolean;
-  /** Atomic 1..64 loaded cells. False on bounds/precondition failure or container replacement; no partial writes. */
-  setBlocks(edits: ReadonlyArray<{ pos: Pos; block: ItemName; properties?: Record<string, StateValue>; expected?: ItemName | BlockState }>): boolean;
+  /** Atomic 1..64 loaded cells. False on bounds/precondition failure or container replacement; no partial writes.
+   *  `options.natural`: the cells GREW (a sapling's tree): edits that still count as natural (`blockEdited` is false, so the
+   *  felling mod tips such a tree whole); any later change of a cell drops the mark. */
+  setBlocks(edits: ReadonlyArray<{ pos: Pos; block: ItemName; properties?: Record<string, StateValue>; expected?: ItemName | BlockState }>, options?: { natural?: boolean }): boolean;
   /**
    * Preenche o paralelepípedo entre dois cantos no MUNDO ABERTO (o gêmeo do `room.world.fill`, que só vale dentro da
    * caixa de uma sala). Não é atômico e tem o seu próprio teto de células por chamada (32 × 32 × 32); manda aos
@@ -300,7 +302,7 @@ export interface WorldApi {
   chunkEdited(pos: Pos): boolean;
   /** A CÉLULA mudou depois de gerada (um jogador, um mod, uma explosão)? `false` = terreno natural. É o que um NPC pergunta antes de cavar. */
   blockEdited(pos: Pos): boolean;
-  /** Por que uma edição que não é de jogador (a de um NPC) é recusada aqui: 'lobby', 'match', 'quarantine', ou null. */
+  /** Por que uma edição que não é de jogador (a de um NPC) é recusada aqui: 'protected' (uma área protegida), 'quarantine', ou null. */
   editProtection(pos: Pos): string | null;
   /** Cavar a célula com `tool` (nome do item, ou null = mão): o tempo de um jogador e o item que sai. */
   digInfo(pos: Pos, tool?: string | null): { readonly seconds: number; readonly drop: string | null };
@@ -310,6 +312,8 @@ export interface WorldApi {
   placeItem(pos: Pos, item: ItemName): boolean;
   /** O y do bloco mais alto da coluna que não é ar, ou −1 numa coluna vazia (o `getTopY(WORLD_SURFACE)` do Fabric). Lê a coluna: gera o chunk se preciso. */
   topBlock(pos: { x: number; z: number }): number;
+  /** With `{ load: false }`: `null` when the column's chunk is not in memory, and nothing is generated (docs/guia-de-mods.md). */
+  topBlock(pos: { x: number; z: number }, options: { load: false }): number | null;
   /** Um bloco cresce e vira outro (a plantação muda de estágio): como `setBlock`, mas antes pergunta ao evento `blockGrow`. `true` se cresceu; `false` se um mod cancelou ou fora do mundo. */
   growBlock(pos: Pos, name: ItemName, properties?: Record<string, StateValue>): boolean;
   /** Explosão do próprio mod: raio, dano, empurrão e itens são os de `options` (ver `docs/sdk-explosions.md`). */
@@ -460,7 +464,10 @@ export interface PlayerApi {
   readonly name: string;
   /** A entidade em que o jogador está montado (o id do mob), ou null. */
   readonly riding: number | null;
+  /** Os números do motor (locais ao mundo em que ele está; perto da origem são as coordenadas verdadeiras). */
   readonly pos: Pos;
+  /** A posição VERDADEIRA, a qualquer distância (o que o /setor mostra). `teleport(worldPos)` leva até lá. */
+  readonly worldPos: WorldPos;
   /** Id permanente da conta (como o UUID do Minecraft): não muda entre sessões; null para bots. */
   readonly uuid: string | null;
   /** Sala atual (`mundo`...). */
@@ -544,6 +551,12 @@ export interface PlayerApi {
   enterStay(name: FullName): boolean;
   /** Tira ele da estadia em que está, como o comando dela (em combate é recusado). `true` se foi tratado. */
   leaveStay(): boolean;
+  /** O LUGAR (`ctx.places`) em que ele está (nome completo) ou `null` quando está no mundo. */
+  readonly place: FullName | null;
+  /** Leva ele a esse lugar (as travas são do motor e as falas do lugar). `true` quando entrou. */
+  enterPlace(name: FullName): boolean;
+  /** Traz ele de volta ao mundo, com o que tinha lá. `true` quando voltou. */
+  leavePlace(): boolean;
   /** As METAS sorteadas para a conta dele agora (o sorteio, os números e a regra da meta de estreia são do motor). */
   goals(): PlayerGoals;
   /** As linhas do `/metas` (metas de hoje, da semana e a de estreia enquanto vale, cada uma com o progresso), no idioma dele. */
@@ -624,7 +637,7 @@ export interface PlayerApi {
   clearSpawnPoint(): boolean;
   /** Manda de volta a ESTE jogador o bloco de verdade em `pos` (o navegador previu algo que o gancho recusou, como fechar uma porta em cima de alguem). `false` fora do mundo / nao carregado. */
   resyncBlock(pos: Pos): boolean;
-  /** Este jogador pode editar a celula? O lobby e protegido; numa partida so dentro da area dela. */
+  /** Este jogador pode editar a celula? Numa área protegida, não. */
   canEdit(pos: Pos): boolean;
   /** Traz um jogador morto de volta (regras de renascer). `false` se esta vivo. */
   respawn(): boolean;
@@ -648,6 +661,8 @@ export interface PlayerApi {
   /** Experiência (só mods): n > 0 dá, n < 0 gasta. */
   addXp(n: number): { total: number; level: number; progress: number };
   xp(): { total: number; level: number; progress: number };
+  /** Habilidades e árvore de talentos (docs/guia-de-mods.md §48; servidor). */
+  readonly abilities: PlayerAbilities | null;
   /** Encanta a pilha do slot (nível 1..maxLevel; respeita items). */
   enchant(slot: ItemSlot, name: FullName, level?: number): boolean;
   enchantments(slot?: ItemSlot): { name: string; level: number }[];
@@ -677,10 +692,14 @@ export interface ServerApi {
   clock(): number;
   /** A chave de dia desse relógio ('AAAA-MM-DD'), que vira à meia-noite do jogo. */
   readonly day: string;
+  /** O RELÓGIO DE JOGO (ms; docs/game-clock.md): anda só com os ticks (devagar sob lag, parado num mundo pausado; um servidor de teste pula com `/tick advance`). O mesmo relógio do `e.now` da ai e dos ganchos de mob: uma duração DENTRO do jogo medida fora de um gancho de mob lê aqui, nunca `Date.now()`. */
+  gameTime(): number;
   /** Regras de jogo (ctx.rules): ler, mudar (salva no mundo) e descrever. */
   readonly rules: ServerRules | null;
   /** Os MODIFICADORES deste mundo (`ctx.modifiers`), do lado do servidor: ler, mudar (salva no mundo e avisa os navegadores) e aplicar uma predefinicao. */
   readonly modifiers: ServerModifiers | null;
+  /** O teto de cada habilidade NESTE servidor (docs/guia-de-mods.md §48): 0 = desligada aqui. Só em tempo de execução. */
+  readonly abilities: { cap(name: string): number | null; setCap(name: string, level: number | null): void; caps(): Record<string, number> } | null;
   /** Mensagem para todos. */
   broadcast(text: string): void;
   /** As regras do servidor (`ctx.serverRules`) na ordem, como `{ title, text }`. */
@@ -698,7 +717,7 @@ export interface ServerApi {
   /** Como `findPlayer`, mas em todas as dimensões (para o que não é sobre o mundo: convite de grupo). */
   findPlayerAnywhere(name: string): PlayerApi | null;
   /** Todos os comandos de chat que este jogador pode usar (os do jogo e os dos mods), na ordem em que aparecem no `/ajuda tudo`. `mod` é o id do mod dono (`null` = motor). */
-  commands(player: PlayerApi): { name: string; help: string; admin: boolean; mod: string | null; /** O comando de entrar na fila de um jogo registrado (ctx.rooms). */ room?: boolean }[];
+  commands(player: PlayerApi): { name: string; help: string; admin: boolean; mod: string | null }[];
   /**
    * `Commands.performPrefixedCommand` do Fabric: roda `text` ("tp Ana 0 70 0", a barra é opcional) como se `as` o tivesse digitado no chat.
    * Valem as MESMAS regras do chat: nível / nó / `requires` do comando, a sala (`rooms`) e o evento `allowCommand`; as respostas vão para `as`.
@@ -761,6 +780,10 @@ export interface AllowHotbarChangeEvent extends BaseEvent, Cancellable { readonl
 export interface AllowStayEnterEvent extends BaseEvent, Cancellable { readonly stay: FullName }
 export interface StayEnterEvent extends BaseEvent { readonly stay: FullName }
 export interface StayLeaveEvent extends BaseEvent { readonly stay: FullName | null; readonly reason: StayLeaveReason }
+/** O jogador vai entrar num LUGAR (`ctx.places`), depois das travas do motor e antes de nada ser guardado. */
+export interface AllowPlaceEnterEvent extends BaseEvent, Cancellable { readonly place: FullName }
+export interface PlaceEnterEvent extends BaseEvent { readonly place: FullName }
+export interface PlaceLeaveEvent extends BaseEvent { readonly place: FullName | null; readonly reason: PlaceLeaveReason }
 /** Um convite de GRUPO (`ctx.parties`) vai sair, depois das travas do motor e da regra de quem ignora. */
 export interface AllowPartyInviteEvent extends BaseEvent, Cancellable { readonly party: FullName; readonly target: string }
 export interface PartyInviteEvent extends BaseEvent { readonly party: FullName; readonly target: string; readonly seconds: number; readonly reason: string }
@@ -773,8 +796,6 @@ export interface PlayerJoinEvent extends BaseEvent { readonly link: string | nul
 export interface PlayerLeaveEvent extends BaseEvent {}
 /** O /stats de uma conta: `uuid`/`name` são a conta mostrada (pode estar offline) e `e.player` é quem pediu. Empurre texto (ou texto traduzível) em `lines`: cada item vira uma linha, até 8 por rodada. */
 export interface PlayerStatsEvent extends BaseEvent { readonly uuid: string | null; readonly name: string | null; lines: (string | TranslatableText)[] }
-/** Uma vitória de partida que CONTOU (treino com bot e saída antes do fim nunca anunciam). `foes` são os adversários da largada que não venceram (sem bot, sem quem saiu). O motor só anuncia o fato. */
-export interface MatchWonEvent extends BaseEvent { readonly room: string; readonly foes: readonly PlayerApi[] }
 /** Uma meta cumprida agora (a de estreia, do dia ou da semana). `goal` é o nome da meta, `when` o escopo em português (`de estreia`, `do dia`, `da semana`), `stat` a estatística que ela lê. A meta só conta: não paga nada. */
 export interface GoalCompletedEvent extends BaseEvent { readonly goal: string; readonly when: string; readonly stat: string }
 export interface PlayerDimensionChangeEvent extends BaseEvent { readonly from: string; readonly to: string }
@@ -810,9 +831,9 @@ export interface AllowFluidFlowEvent extends ServerEvent, Cancellable { readonly
 export interface EatEvent extends BaseEvent { readonly item: FullName; readonly food: number }
 export interface CraftEvent extends BaseEvent { readonly recipe: string | null; readonly out: FullName; readonly n: number }
 export interface HotbarChangeEvent extends BaseEvent { readonly from: number; readonly to: number }
-/** O que o jogador fez em `playerAction`: pediu pra quebrar (`break`) ou colocar (`place`) um bloco, ou entrou numa fila (`queue`). */
-export type PlayerActionKind = 'break' | 'place' | 'queue';
-/** O jogador FEZ algo (a régua "já agiu" do motor): pediu pra quebrar/colocar um bloco (antes de o motor decidir, então um pedido recusado conta) ou entrou numa fila de partida. `room` é a sala onde estava. */
+/** O que o jogador fez em `playerAction`: pediu pra quebrar (`break`) ou colocar (`place`) um bloco. */
+export type PlayerActionKind = 'break' | 'place';
+/** O jogador FEZ algo (a régua "já agiu" do motor): pediu pra quebrar/colocar um bloco (antes de o motor decidir, então um pedido recusado conta). `room` é a sala onde estava. */
 export interface PlayerActionEvent extends BaseEvent { readonly kind: PlayerActionKind; readonly room: string }
 export interface ServerEvent { readonly world: WorldApi; readonly server: ServerApi }
 export interface TickEvent extends ServerEvent { readonly tick: number; readonly dt: number }
@@ -875,7 +896,7 @@ export interface EntityUnloadEvent extends ServerEvent {
 /**
  * `entityTrackStart` / `entityTrackStop` (`EntityTrackingEvents.START_TRACKING` / `STOP_TRACKING`): `player` (quem olha) passou
  * a ver / deixou de ver `entity`, pela MESMA regra que decide o que o navegador recebe nas listas `mobs` e `state` (mesma
- * dimensão, até a distância de visão em x e z; espectador de partida nunca é visto). `kind` diz o que `entity` é. Não valem
+ * dimensão, até a distância de visão em x e z). `kind` diz o que `entity` é. Não valem
  * para projétil nem item no chão, nem para um observador que é bot. Em mod sandbox o evento chega como observação.
  */
 export type EntityTrackStartEvent = BaseEvent & (
@@ -922,22 +943,20 @@ export interface ChatMessageEvent extends BaseEvent { readonly text: string }
  * Uma linha que o SERVIDOR manda a este jogador, já resolvida na língua dele. `allowGameMessage` cancela,
  * `modifyGameMessage` aceita a nova linha em `e.text` (vazia = nada é enviado) e `gameMessage` só observa.
  *
- * A linha pode levar campos estruturados, editáveis como o `text` (o `MODIFY_TITLE` do Fabric): `title` (o aviso grande
- * no meio da tela, já na língua do leitor) e `vote` (a barra de notas da votação, `false` = desliga). Só existem quando
- * a linha os tem; um mod pode trocá-los, acrescentar um, ou pôr `null` para tirar. O que sobra neles é o que vai. A marca
+ * A linha pode levar um campo estruturado, editável como o `text` (o `MODIFY_TITLE` do Fabric): `title` (o aviso grande
+ * no meio da tela, já na língua do leitor). Só existe quando a linha o tem; um mod pode trocá-lo, acrescentá-lo, ou pôr
+ * `null` para tirar. O que sobra nele é o que vai. A marca
  * de administrador do `/op` NÃO é campo daqui: viaja em mensagem própria (protocolo 88) e nenhum evento a cancela.
  */
 export interface GameMessageEvent extends BaseEvent {
-  /** Só leitura aqui: só o `modifyGameMessage` (`ModifyGameMessageEvent`) relê o que o handler deixa em `text`, `title` e `vote`. */
+  /** Só leitura aqui: só o `modifyGameMessage` (`ModifyGameMessageEvent`) relê o que o handler deixa em `text` e `title`. */
   readonly text: string;
   readonly title?: { big: string; small?: string } | null;
-  readonly vote?: { owner: string; secs: number } | false | null;
 }
-/** `modifyGameMessage`: o único dos três em que o que o handler deixa em `text`, `title` e `vote` é o que vai ao jogador. */
+/** `modifyGameMessage`: o único dos três em que o que o handler deixa em `text` e `title` é o que vai ao jogador. */
 export interface ModifyGameMessageEvent extends GameMessageEvent {
   text: string;
   title?: { big: string; small?: string } | null;
-  vote?: { owner: string; secs: number } | false | null;
 }
 export interface AllowGameMessageEvent extends GameMessageEvent, Cancellable {}
 /** O mesmo, para a resposta de um comando (`command` = o nome digitado, sem a barra). */
@@ -961,6 +980,10 @@ export interface EventMap {
   allowStayEnter: AllowStayEnterEvent;
   stayEnter: StayEnterEvent;
   stayLeave: StayLeaveEvent;
+  /** Antes de entrar num lugar. Cancelar recusa a entrada, calado. */
+  allowPlaceEnter: AllowPlaceEnterEvent;
+  placeEnter: PlaceEnterEvent;
+  placeLeave: PlaceLeaveEvent;
   allowPartyInvite: AllowPartyInviteEvent;
   partyInvite: PartyInviteEvent;
   allowPartyJoin: AllowPartyJoinEvent;
@@ -971,8 +994,6 @@ export interface EventMap {
   playerJoin: PlayerJoinEvent;
   /** As linhas do /stats de uma conta (que pode estar offline): ponha as suas em `e.lines`. */
   playerStats: PlayerStatsEvent;
-  /** Uma vitória de partida que contou. */
-  matchWon: MatchWonEvent;
   /** Uma meta cumprida. */
   goalCompleted: GoalCompletedEvent;
   playerLeave: PlayerLeaveEvent;
@@ -1074,8 +1095,6 @@ export interface ClientReceiveChatEvent { text: string; readonly from: string | 
 export interface ClientReceiveGameMessageEvent { text: string; readonly overlay: boolean }
 /** O aviso grande (`title`) de uma linha do servidor. Em `modifyReceiveTitle`, `big` e `small` são editáveis. */
 export interface ClientReceiveTitleEvent { big: string; small: string }
-/** A barra de votação (`vote`) de uma linha do servidor. `clear`: a linha a fecha (`vote: false`). Em `modifyReceiveVote`, `owner` é editável. */
-export interface ClientReceiveVoteEvent { owner: string; readonly secs: number; readonly clear: boolean }
 /** A dica sobre um item (`ItemTooltipCallback`): `lines` (a primeira é o nome) se edita no lugar; até 16 linhas de 120 caracteres. */
 export interface ClientItemTooltipEvent { readonly item: FullName | null; readonly stack: Readonly<{ id: number; n?: number; dur?: number; components?: Record<string, any> }>; lines: string[] }
 /** O que o jogador digitou no chat. Em `modifySendChat`, `text` é editável. */
@@ -1134,12 +1153,6 @@ export interface ClientEventMap {
   modifyReceiveTitle: ClientReceiveTitleEvent;
   /** O aviso grande como vai aparecer. */
   receiveTitle: ClientReceiveTitleEvent;
-  /** Antes de abrir (ou fechar) a barra de votação; cancelar a deixa como está. */
-  allowReceiveVote: ClientReceiveVoteEvent & Cancellable;
-  /** Troque `e.owner` (o nome que a barra mostra). */
-  modifyReceiveVote: ClientReceiveVoteEvent;
-  /** A barra como vai aparecer. */
-  receiveVote: ClientReceiveVoteEvent;
   /** A dica de QUALQUER item, depois do `onTooltip` do próprio (`ItemTooltipCallback`): acrescente, troque ou tire linhas de `e.lines`. */
   itemTooltip: ClientItemTooltipEvent;
   /** Antes de enviar o que o jogador digitou; cancelar não envia (`ClientSendMessageEvents.ALLOW_CHAT`). */
@@ -1197,6 +1210,8 @@ export interface BlockTranslucency {
   alpha: number;
   /** Linear rgb factors 0..1 over the tile's colour (the daylight term; torchlight stays white). */
   color?: [number, number, number];
+  /** Darkens with the thickness seen through (issue #146): a face's alpha counts the run of this same block behind it, 1 - (1 - alpha)^n, up to 8 cells (ice). */
+  thickness?: boolean;
 }
 export type ModelFace = 'west' | 'east' | 'down' | 'up' | 'north' | 'south';
 /**
@@ -1205,6 +1220,12 @@ export type ModelFace = 'west' | 'east' | 'down' | 'up' | 'north' | 'south';
  * alpha when it has one. Omitted, the quad follows the pass the block itself chose.
  */
 export type ModelBlend = 'opaque' | 'cutout' | 'translucent';
+/**
+ * Live fire: 'flame' moves the quad (the bottom of its texture is the root and holds, the top is the tip and sways,
+ * licks and stretches) and flickers its colour; 'glow' pulses like an ember; 'spark' is one pixel thrown up now and
+ * then (a 1 px square in the x-y plane facing +z). Drawn by the TILE: give the fire a texture of its own.
+ */
+export type ModelFire = 'none' | 'glow' | 'flame' | 'spark';
 /**
  * The material of a quad, declarable on the model (the default of everything under it), on an element (the default
  * of its faces) or on one face — the nearest declaration wins. See docs/sdk-block-material.md.
@@ -1220,6 +1241,8 @@ export interface BlockModelMaterial {
   ao?: boolean;
   /** The pass of this quad, overriding the block's own. */
   blend?: ModelBlend;
+  /** Live fire on this quad, animated on the GPU (the drawing only: `light` still lights). See docs/sdk-block-material.md. */
+  fire?: ModelFire;
 }
 /** A point of a free triangle/quad: x, y, z in cell pixels and u, v in texture pixels (v from the top). */
 export type ModelVertex = [number, number, number, number, number];
@@ -1438,7 +1461,7 @@ export interface ExplosiveProps extends BlastProps {
 }
 export interface IgniteResult {
   readonly ok: boolean;
-  /** Por que não acendeu: não é explosivo, área protegida (lobby), teto do jogador ou teto do mundo. */
+  /** Por que não acendeu: não é explosivo, área protegida, teto do jogador ou teto do mundo. */
   readonly reason?: 'not_explosive' | 'protected' | 'player_limit' | 'world_limit';
   /** O teto que barrou (`player_limit` / `world_limit`). */
   readonly limit?: number;
@@ -1481,6 +1504,8 @@ export interface BlockProps {
   explosive?: ExplosiveProps;
   /** A aba criativa do item de bloco (como `ItemProps.group`). */
   group?: string;
+  /** O lugar do item de bloco DENTRO da aba (como `ItemProps.groupOrder`). */
+  groupOrder?: number;
   /** Ground takeoff impulse factor 0..2; default 1. Water/flight retain their own rules. */
   jumpFactor?: number;
   /** Fraction 0..1 of landing speed returned upward; default 0. Height scales with its square. */
@@ -1489,6 +1514,8 @@ export interface BlockProps {
   speedFactor?: number;
   /** Ground acceleration/braking factor .05..4; default 1. Smaller values slide. */
   groundFriction?: number;
+  /** Never stops the VIEW (issue #146): the room probe and cave culling see through it although it is drawn as a cube (ice). Light and faces are unchanged. */
+  seeThrough?: boolean;
   /** Landing damage factor 0..4, default 1. Chosen by actual server collision support. */
   fallDamageMultiplier?: number;
   /** Climbable (ladder, vine): touching it, forward/jump climbs, sneak holds, nothing slides down; the fall restarts on it. Engine-level, validated on the server. See docs/sdk-climbing.md. */
@@ -1577,8 +1604,16 @@ export interface BlockProps {
    * Wind on the block in the shaded graphics presets (Médio and up): `true` = the default strength, a number 0..1 =
    * that strength, `false`/0 = never. Without it, leaves (tag `c:leaves`) and `shape: 'cross'` plants sway. A
    * non-solid block bends from its base, a solid one moves whole. Purely visual (per texture tile). See docs/guia-de-mods.md §32.9.
+   * `{ strength?, faces? }`: that strength, only on the tiles of those faces (`['side']`: a sapling's leaf card, not its bark).
    */
-  sway?: boolean | number;
+  sway?: boolean | number | { strength?: number; faces?: string[] };
+  /**
+   * The cell holds this block AND a source of the named fluid (full name, `'mineclaude:water'`): a coral on the sea
+   * floor, a reed in a pond. Bodies swim and breathe the fluid there, the mesher draws the fluid around the shape, the
+   * flow never overwrites it, breaking it leaves the source, and it can only be placed into a source of that fluid.
+   * Not with `liquid`, `gravity`, `structure`, `tall` or `door`. See docs/sdk-block-geometry.md.
+   */
+  submerged?: string;
   /**
    * A NATURAL tree trunk: still a full solid cube for the game (collision, light, physics), drawn by the browser as a
    * detailed 3D trunk (bark ridges, root flare onto the ground, branch stubs, joints, taper; plain cube far away).
@@ -1626,11 +1661,22 @@ export interface BlockProps {
    * Um item que só às vezes cai, além do `drop` (a tabela de loot do bloco com uma entrada de chance: as folhas e a maçã).
    * Um único sorteio por quebra: cai com `chance` (0 a 1, exclusivo do 0). Só vale quebrando com a ferramenta certa, como o `drop`.
    */
-  chanceDrop?: ({ item: FullName; chance: number }) | any /* tipo aberto: aceita a forma declarada acima ou uma equivalente */;
+  /** One `{ item, chance }`, or a list of 1..4 rolled in order (the first that comes up is the drop: at most one item). */
+  chanceDrop?: ({ item: FullName; chance: number }) | ReadonlyArray<{ item: FullName; chance: number }> | any /* tipo aberto: aceita a forma declarada acima ou uma equivalente */;
   /** Tabela de loot (mod:nome) sorteada ao quebrar, no lugar de `drop`. */
   loot?: string;
   /** Luz, 0 a 14. */
   light?: number;
+  /**
+   * A luz em volta de quem SEGURA o item do bloco (e do item largado no chão): uma luz dinâmica que anda junto, sem
+   * atravessar parede. Sem este campo, um bloco com `light` ilumina com esse nível, na cor quente da tocha; `false` = não ilumina.
+   */
+  heldLight?: HeldLight | false;
+  /**
+   * Uma luz DINÂMICA no bloco colocado (um refletor): cor, alcance e um cone em eixos do mundo (`cone.dir`), que a luz
+   * assada (`light`) não tem. Num estado (`states.variants[].props`) cada estado leva o seu. Veja docs/dynamic-lights.md.
+   */
+  dynamicLight?: LightSource | false;
   shape?: ('cube' | 'slab' | 'stairs' | 'torch' | 'panel' | 'cross' | 'fence' | 'gate') | any /* tipo aberto: aceita a forma declarada acima ou uma equivalente */;
   top?: number;
   replaceable?: boolean;
@@ -1681,6 +1727,8 @@ export interface ItemProps {
   inventory?: { size: number; screen: FullName };
   /** A aba criativa do item (ctx.items.group): `id` do próprio mod ou `mod:id`. Sem grupo, o item só aparece na busca da paleta. */
   group?: string;
+  /** O lugar do item DENTRO da aba (padrão 0; menor primeiro, empate mantém a ordem dos ids). Ver `docs/sdk-creative-tabs.md`. */
+  groupOrder?: number;
   use?: ItemUse;
   /** Atira projéteis. `charge` carrega segurando; `load` arma e depois dispara. */
   ranged?: { mode: 'charge' | 'load'; ammo: FullName };
@@ -1735,6 +1783,10 @@ export interface ItemProps {
    */
   armor?: { part: number; points: number };
   weapon?: { reach?: number; cooldownMs?: number; shieldBreakMs?: number };
+  /** `false`: o item é de COMBATE e não MINERA. Segurar o botão de atacar com ele só golpeia (nunca cava), e ele quebra apenas bloco que cede na hora (`hardness: 0`, como a grama alta, a flor ou a teia). É o que as espadas, as lanças e os machados de guerra do jogo declaram. Padrão: mina como qualquer item. */
+  canMine?: boolean;
+  /** A luz em volta de quem segura o item (e do item largado no chão): ver `HeldLight`. Uma lanterna: `{ level: 14, reach: 24, cone: { angle: 25 } }`. */
+  heldLight?: HeldLight | false;
   interactive?: boolean;
   tool?: { type: string; tier: number; speed: number; effectiveBlocksTag?: string; transformer?: FullName; attackWear?: number };
   /** Clique direito com o item na mão, num bloco ou no ar (no ar, `pos` e `block` são `null`). */
@@ -1826,6 +1878,69 @@ export declare class NeutralMob extends MobType {
   aiEvery: number;
   onHurt(e: MobHurtEvent): void;
   ai(e: MobAiEvent): MobAiDecision | null;
+}
+/** The depth a swimmer keeps in its water column (docs/sdk-swimming.md). */
+export interface SwimBand {
+  /** The body's top stays at least this far under the surface (blocks). Default 0.3. */ surface?: number;
+  /** The feet stay at least this far over the floor. Default 0.2. */ floor?: number;
+  /** Where in the column it likes its feet: 0 = on the floor, 1 = at the surface. Default [0.2, 0.8]. */ prefer?: readonly [number, number];
+  /** Never deeper than this many blocks under the surface (sunlit water). */ maxUnder?: number;
+  /** Never shallower than this (dark water). */ minUnder?: number;
+}
+/** The numbers of a swimmer kind: `static SWIM = { ...SwimMob.SWIM, speed: 3 }`. */
+export interface SwimOptions {
+  /** Cruise speed (blocks/s). */ speed: number;
+  /** The fastest it ever swims (blocks/s). */ max: number;
+  /** 1/s: how fast its velocity follows what it wants (its inertia). */ accel: number;
+  /** The wander's turn rate, at most (rad/s). */ turn: number;
+  /** The wander's pitch, at most (rad). */ climb: number;
+  /** The body height the depth band keeps under the surface (blocks). */ height: number;
+  band: SwimBand;
+  /** Its feelers: how far ahead the way must be water (blocks). */ reach: number;
+  /** How often (game ms) the column (surface, floor) is read again. */ senseMs: number;
+  /** How far it looks up for the surface and down for the floor (cells). */ scanUp: number; scanDown: number;
+  /** How much of the sea's current it rides (0..1). */ drift: number;
+  /** Beached: after `graceMs` out of water, `damage` every `everyMs`; it flops with a hop of `hop` blocks/s. null = amphibious (never dries). */ dry: null | { graceMs: number; damage: number; everyMs: number; hop: number };
+  /** A wild one with no player within `far` blocks for `ms` (game time) leaves the world. null = never. */ despawn: null | { far: number; ms: number };
+}
+/** What a swimmer's `think(e, s)` answers this think; null = the wander. */
+export interface SwimWish {
+  /** The wanted velocity [vx, vy, vz] (blocks/s). */ go?: readonly number[];
+  /** 1/s: its inertia for this wish (default SWIM.accel). */ rate?: number;
+  /** Face this point instead of the way it swims. */ look?: { x: number; y: number; z: number };
+  /** The engine's attack decision (as in MobAiDecision.attack). */ attack?: MobAiDecision['attack'];
+  /** false: no depth band this time; a SwimBand: this one instead of the kind's. */ band?: boolean | SwimBand;
+  /** false: no feelers this time (it means to touch something). */ feel?: boolean;
+  /** Game ms it leaves the water on purpose (a breach): no surface cap, no beaching. */ leap?: number;
+  /** Ashore only: a hop at this vertical speed (blocks/s). */ hop?: number;
+}
+/** What `think(e, s)` is told: the water around the swimmer this think. */
+export interface SwimSense {
+  /** Its middle is in water. */ readonly wet: boolean;
+  /** The surface over it, the floor under it (heights) and the column's depth. */ readonly top: number; readonly floor: number; readonly depth: number;
+  /** How far its top is under the surface, its feet over the floor (blocks). */ readonly under: number; readonly over: number;
+  /** The heights its kind's band allows (lo..hi) and prefers (at0..at1). */ readonly band: { lo: number; hi: number; at0: number; at1: number };
+  /** Seconds since its last think. */ readonly el: number;
+  /** The game clock (ms). */ readonly now: number;
+  /** Whether the cell at (x, y, z) holds water. */ water(x: number, y: number, z: number): boolean;
+  /** A step of its smooth wander: a velocity at cruise speed. */ wander(): [number, number, number];
+  /** The sea's current here now (blocks/s). */ current(): [number, number, number];
+}
+/**
+ * A creature of the water (docs/sdk-swimming.md): swims in 3D with inertia, keeps the depth of its kind, feels its way, may ride the
+ * sea's current, never leaves through the surface unless it leaps, flops and dries out when beached (unless `SWIM.dry` is null) and leaves
+ * the world when no player came near for a while. `gravity = 0`, `aiEvery = 4`, `aiBudget = 100`; spawn it with `when: 'water'` rules.
+ * A HOSTILE swimmer declares `burn = false`: the sun burns a hostile at the world's surface, and at sea that surface is the floor.
+ */
+export declare class SwimMob extends MobType {
+  static SWIM: SwimOptions;
+  gravity: number;
+  aiEvery: number;
+  aiBudget: number;
+  ai(e: MobAiEvent): MobAiDecision | null;
+  travel(e: MobTravelEvent): void;
+  /** What it wants this think (override it); null or absent = the wander. */ think?(e: MobAiEvent, s: SwimSense): SwimWish | null;
+  /** An amphibious kind on land: the same answer, with gravity on. */ ashore?(e: MobAiEvent, s: SwimSense): SwimWish | null;
 }
 /**
  * Um pedaço de comportamento (o Goal do Fabric): `canUse(e, mem)` diz se assume o tick, `tick(e, mem)` devolve a decisão do `ai`
@@ -2072,17 +2187,45 @@ export declare class MovementModeType {
    * no jogo inteiro, e os três são do mod base (`mods/mineclaude/movement/`). Um modo de mod deixa fora.
    */
   role?: ('ground' | 'swim' | 'flight' | null) | any /* tipo aberto: aceita a forma declarada acima ou uma equivalente */;
+  /**
+   * Este modo cuida do passo INTEIRO? Um modo normal decide só a vertical: quando o `travel` roda, o motor já
+   * acelerou a andada no plano xz. `ownsWalk = true` diz "me dá o passo todo": o motor pula a horizontal dele (a
+   * andada, a esquiva, o impulso dos golpes) e a ESCALADA, e o modo escreve as três componentes da velocidade. É o
+   * que um modo cujo "para baixo" não é −y precisa — no espaço o eixo da queda pode ser x ou z, e a aceleração em xz
+   * comeria a queda. Os três modos do jogo não declaram.
+   */
+  ownsWalk?: boolean;
   /** Este modo vale no estado de agora? */
   applies(e: MovementTravelEvent): boolean;
   /** Decide `e.velocity` (blocos/s) e chama `e.move()`. Puro: nada de DOM, de Three.js nem de estado próprio. */
   travel(e: MovementTravelEvent): void;
 }
 /** O que um `travel(e)` recebe. Os campos são os MESMOS nos dois lados. */
+/**
+ * O QUADRO DO CORPO: três vetores unitários, de mão direita, com o `up` para onde
+ * aponta a cabeça. No mundo normal é sempre o `up = (0, 1, 0)` de sempre; no espaço ele vem da gravidade local.
+ */
+export interface BodyFrame {
+  right: { x: number; y: number; z: number };
+  up: { x: number; y: number; z: number };
+  forward: { x: number; y: number; z: number };
+}
 export interface MovementTravelEvent {
   input: { forward: number; strafe: number; jump: boolean; sprint: boolean; down: boolean; guard: boolean };
   /** Blocos/s, MUTÁVEL: é o que o modo decide (pode mexer na horizontal também, que já foi calculada). */
   velocity: { x: number; y: number; z: number };
   pos: { x: number; y: number; z: number };
+  /** Para onde o corpo olha, em radianos: um modo que cuida da andada (`ownsWalk`) precisa dele para saber "em frente". */
+  yaw: number;
+  /** O pitch do olhar, em radianos (no servidor é sempre 0: ele valida o TAMANHO da velocidade, não a direção). */
+  pitch: number;
+  /**
+   * O quadro do OLHAR LIVRE (no espaço, fora do chão, o mouse gira um quadro sem polo, com roll), ou `null`. Só o
+   * navegador o tem; um modo que mova o corpo relativo a ele tem de pedir ao servidor só uma velocidade (o envelope).
+   */
+  lookFrame: BodyFrame | null;
+  /** O nome completo da dimensão em que o corpo está (`null` no Overworld): é o que diz qual gravidade vale ali. */
+  dimension: FullName | null;
   dt: number;
   profile: MovementProfileDesc;
   /** Blocos/s²: o `mineclaude:gravity` do jogador × a gravidade do jogo. */
@@ -2104,9 +2247,88 @@ export interface MovementTravelEvent {
   touching(name: FullName): boolean;
   /** Integra `velocity` por `dt`, com colisão e degrau; devolve se bateu em parede. No servidor não move nada. */
   move(): boolean;
+  /**
+   * O MESMO passo, no quadro do corpo: colisão de CÁPSULA com os pés apontando para onde o `quadro` diz, em vez da
+   * caixa alinhada aos eixos com os pés em +y. Serve a um modo cujo "para baixo" não é −y (o espaço). Os três modos do
+   * jogo usam o `move()` e não mudam. No servidor também não move nada.
+   */
+  moveIn(frame: BodyFrame): boolean;
   /** O quique deste pouso (0 no servidor). */
   rebound(impact: number): number;
 }
+/** Uma MECÂNICA do motor que uma habilidade move (docs/guia-de-mods.md §48). */
+export type AbilityMechanic = 'slide' | 'dodge' | 'landing_roll' | 'swim' | 'climb' | 'stride' | 'wallrun';
+/** Um nível: os números da mecânica (cada um dentro da faixa dela) e modificadores de atributo, como num efeito. */
+export interface AbilityLevel {
+  [param: string]: number | AbilityAttributeModifier[] | undefined;
+  attributes?: AbilityAttributeModifier[];
+}
+export interface AbilityAttributeModifier { attribute: string; amount: number; operation?: 'add_value' | 'add_multiplied_base' | 'add_multiplied_total' }
+export interface AbilityDef {
+  name: string | TranslatableText; description?: string | TranslatableText;
+  /** O galho (nome completo ou caminho do seu mod); padrão `mobility` do seu mod. */
+  branch?: string;
+  kind?: 'passive' | 'active';
+  /** A mecânica do motor que ela move (uma habilidade por mecânica no jogo inteiro); sem ela, só `attributes` por nível. */
+  mechanic?: AbilityMechanic;
+  /** 1 a 4 níveis; o número que um nível não diz é o do nível anterior. */
+  levels: AbilityLevel[];
+  /** Pré-requisitos para a concessão por comando: { 'mod:habilidade': nível }. Na árvore quem manda são as arestas. */
+  requires?: Record<string, number>;
+  icon?: string; order?: number;
+  /** Só a mecânica `climb`: em vigor, o nível 0 tira o que o motor dá a todos (fica só escada e cipó). */
+  restricts?: boolean;
+  /** A conta que já tinha jogado ganha este nível uma vez quando conhece a habilidade. */
+  grandfather?: { level: number };
+}
+export interface TalentBranchDef {
+  name: string | TranslatableText; description?: string | TranslatableText;
+  /** '#rrggbb': a cor do tronco e dos nós liberados. */
+  color?: string; order?: number;
+  /** O modificador de mundo que desliga o galho inteiro (desligado = toda habilidade dele em 0). */
+  modifier?: string;
+  /** A regra de jogo (booleana) que libera o galho inteiro no máximo. */
+  allUnlockedRule?: string;
+  /** Mostrado com "em breve", nunca liberável. */
+  soon?: boolean;
+}
+export interface TalentNodeDef {
+  branch: string;
+  kind?: 'minor' | 'major';
+  /** A habilidade e o nível que este nó dá (sem habilidade: um nó só de passagem). */
+  ability?: string; level?: number;
+  /** Custo em pontos de talento (1 ponto por nível de XP). */
+  cost: number;
+  /** Lugar na coluna do galho: x -1..1, y 0 (a raiz, embaixo) .. 1 (o topo). */
+  x: number; y: number;
+  /** Os vizinhos (as arestas valem dos dois lados): um nó precisa de um vizinho liberado, ou ser raiz. */
+  links?: string[];
+  root?: boolean; soon?: boolean;
+  name?: string | TranslatableText; description?: string | TranslatableText;
+}
+export type TalentBlocker = null | 'unknown' | 'soon' | 'owned' | 'branch_off' | 'adjacent' | 'points';
+export interface AbilitiesApi {
+  register(path: string, def: AbilityDef): string;
+  branch(path: string, def: TalentBranchDef): string;
+  node(path: string, def: TalentNodeDef): string;
+  list(): any[]; branches(): any[]; nodes(): any[]; mechanics(): AbilityMechanic[];
+  /** As regras da árvore, as mesmas do servidor: por que um nó não pode ser liberado agora (null = pode). */
+  blocker(unlockedNodes: string[], node: string, xpLevel: number): TalentBlocker;
+  spent(unlockedNodes: string[], branch?: string | null, freeNodes?: string[]): number;
+}
+/** `player.abilities` no servidor. */
+export interface PlayerAbilities {
+  /** O nível EFETIVO aqui (0 = travada, desligada neste mundo ou numa sala de minijogo). */
+  level(name: string): number;
+  /** O que o jogador tem (nós liberados + concessões), sem as travas do mundo. */
+  owned(name: string): number;
+  grant(name: string, level: number): void;
+  unlock(node: string): TalentBlocker;
+  nodes(): string[];
+  points(): number;
+  reset(branch?: string | null): number;
+}
+
 export interface MovementApi {
   /** Nos dois lados, na mesma ordem (o navegador prevê com o mesmo perfil). Devolve o nome completo. */
   profile(path: string, desc: MovementProfileDesc | MovementProfileType): string;
@@ -2200,6 +2422,8 @@ export declare class WorldModifierType {
   requiresRestart?: boolean;
   /** Decidido quando o mundo nasce (geracao): implica `requiresRestart`. */
   worldgenOnly?: boolean;
+  /** A escolha de NASCIMENTO do mundo que este interruptor decide (hoje so `'biomes'`: nascer desligado = mundo sem biomas). Implica `worldgenOnly`. */
+  governs?: 'biomes';
   /** Nomes completos de modificadores que nao podem estar ligados junto com este (ate 16). */
   conflicts?: FullName[];
   /**
@@ -2212,7 +2436,7 @@ export declare class WorldModifierType {
 export interface WorldModifierDesc {
   name: Text | string; description?: Text | string; category?: string; order?: number;
   type?: 'boolean' | 'integer' | 'number' | 'enum'; default: ModifierValue; legacy?: ModifierValue;
-  choices?: string[]; min?: number; max?: number; parent?: FullName; requiresRestart?: boolean; worldgenOnly?: boolean;
+  choices?: string[]; min?: number; max?: number; parent?: FullName; requiresRestart?: boolean; worldgenOnly?: boolean; governs?: 'biomes';
   conflicts?: FullName[]; gamerules?: Record<string, Record<FullName, ModifierValue>>;
 }
 /** Uma PREDEFINICAO: um botao de "Criar mundo" que escolhe um conjunto inteiro de valores de uma vez. */
@@ -2247,6 +2471,8 @@ export interface ModifierGate { items?: FullName[]; blocks?: FullName[]; recipes
 export interface ModifiersApi {
   /** Nos dois lados, na mesma ordem. Devolve o nome completo. So dentro de `register`. */
   register(path: string, desc: WorldModifierDesc | WorldModifierType): FullName;
+  /** O NOME ANTIGO deste modificador, que mundos nascidos antes da renomeacao guardam no `modifiers` do world.json. Ver `docs/sdk-renames.md`. */
+  renamedFrom(oldName: FullName, path: string): FullName;
   /** Uma predefinicao da tela "Criar mundo". So dentro de `register`. Devolve o nome completo. */
   preset(path: string, desc: ModifierPresetDesc | ModifierPresetType): FullName;
   /**
@@ -2496,7 +2722,7 @@ export interface StayEvent { readonly player: PlayerApi; readonly data: Record<s
 /** `onLeave`: por que a estadia acabou. */
 export type StayLeaveReason = 'command' | 'death' | 'outside' | 'mod';
 /** `refuse`: que caminho está sendo recusado. */
-export type StayRefusalWhat = 'enter' | 'leave' | 'spawn' | 'lobby';
+export type StayRefusalWhat = 'enter' | 'leave' | 'spawn' | 'place';
 /** `refuse` com `what: 'enter'`: qual trava falou. */
 export type StayEnterReason = 'room' | 'combat' | 'hurt' | 'liquid' | 'air' | 'wait' | 'blocked';
 /** Os números do sorteio do ponto de chegada que o motor faz dentro da área (B-225). */
@@ -2504,9 +2730,9 @@ export interface StayArrival { columns?: number; step?: number; range?: number; 
 /**
  * Uma ESTADIA: um lugar DENTRO do mundo em que o jogador entra com as coisas dele guardadas (a Quarentena do jogo
  * base). O motor cuida das travas do caminho (morto, outra sala, combate, dano recente, chão, a espera entre trocas
- * de lugar — as mesmas do lobby), de guardar o inventário em `p.worldState` e entregar um vazio, do teleporte, da
- * varredura de quem saiu da caixa, da morte que a desfaz e de perguntar à estadia se um caminho dele (/spawn, o
- * lobby) está recusado. NENHUM texto é do motor: toda linha vem dos ganchos.
+ * de lugar — as mesmas de um LUGAR), de guardar o inventário em `p.worldState` e entregar um vazio, do teleporte, da
+ * varredura de quem saiu da caixa, da morte que a desfaz e de perguntar à estadia se um caminho dele (/spawn, a ida a
+ * um lugar) está recusado. NENHUM texto é do motor: toda linha vem dos ganchos.
  */
 export declare class StayType {
   /** O nome completo da ÁREA que a contém (`ctx.zones.area` / `ctx.worldgen.area`). */
@@ -2545,6 +2771,58 @@ export interface StaysApi {
   replace(name: FullName, stay: StayType | ((previous: Readonly<Partial<StayType>>) => StayType), opts?: ChainOptions): void;
   /** Embrulha ganchos da estadia de qualquer mod; `previous` é o ÚLTIMO argumento (`previous()` repete os recebidos; não chamar troca o gancho). */
   wrap(name: FullName, hooks: ChainWrappers<StayType>, opts?: ChainOptions): void;
+}
+// ------------------------------------------------- lugares (ctx.places)
+/** O que um lugar recebe nos ganchos. */
+export interface PlaceEvent { readonly player: PlayerApi; readonly world: WorldApi }
+/** `onLeave`: por que ele voltou ao mundo. */
+export type PlaceLeaveReason = 'command' | 'closed' | 'outside' | 'mod';
+/** `refuse`: qual trava falou. `stay` e `room` trazem em `text` a frase da estadia ou da sala. */
+export type PlaceRefusalReason = 'dead' | 'stay' | 'place' | 'room' | 'combat' | 'hurt' | 'liquid' | 'air' | 'wait' | 'closed' | 'blocked';
+/**
+ * Um LUGAR: algum lugar FORA do mundo para onde o jogador vai e de onde volta (o salão seguro do jogo base, um hub, uma
+ * sala de espera). O motor cuida das travas do caminho (morto, combate, dano recente, no chão, fora de líquido, a espera
+ * entre trocas de lugar), de guardar o estado do mundo em `p.worldState` (e, com `inventory: 'swap'`, de entregar um
+ * inventário vazio), da viagem (uma dimensão própria ou um teleporte) e da volta, e das REGRAS enquanto ele está lá.
+ * NENHUM texto é do motor: toda linha vem dos ganchos. A ÁREA protegida em volta (nada se edita, nada explode) é uma
+ * área de papel `protected` (`ctx.worldgen.area`), que pode ser só da dimensão do lugar (`dimension`).
+ */
+export declare class PlaceType {
+  /** O ponto de chegada (obrigatório). */
+  spawn: Pos;
+  /** O nome completo da DIMENSÃO do lugar (opcional). Com ela ninguém chega a pé: não precisa de borda nem de parede. */
+  dimension?: string;
+  /** `'swap'` (padrão): as coisas do mundo ficam guardadas e ele chega sem nada; `'keep'`: leva o que tem. */
+  inventory?: 'swap' | 'keep';
+  /** Vida, fome e ar cheios na chegada (padrão true). */
+  heal?: boolean;
+  /** O que continua valendo lá dentro (padrão false para todos): dano/PvP, fome, hostis nascendo perto, jogar itens fora. */
+  pvp?: boolean;
+  hunger?: boolean;
+  hostiles?: boolean;
+  drops?: boolean;
+  /** Uma conta NOVA chega aqui no primeiro login (padrão false). */
+  newcomers?: boolean;
+  /** O nome completo de um modificador de mundo: desligado, o lugar fecha e quem está dentro volta ao mundo. */
+  modifier?: string;
+  /** Como uma frase diz que alguém está lá ("no lobby"). */
+  where?: Text | string;
+  /** Ele chegou (`again`: já estava lá e pediu de novo, voltou ao ponto de chegada; `firstSession`: a parte da primeira sessão, se for a vez). */
+  onEnter?(e: PlaceEvent & { readonly again: boolean; readonly firstSession?: Text | string }): void;
+  /** Ele voltou ao mundo. */
+  onLeave?(e: PlaceEvent & { readonly reason: PlaceLeaveReason }): void;
+  /** A frase de uma recusa (nada = nada a dizer). */
+  refuse?(e: PlaceEvent & { readonly what: 'enter' | 'leave'; readonly reason: PlaceRefusalReason; readonly seconds?: number; readonly text?: Text | string }): Text | string | null | void;
+}
+export interface PlacesApi {
+  /** Registra um lugar (só servidor; no navegador só confere). Devolve o nome completo. */
+  register(path: string, place: PlaceType): string;
+  /** Desliga o lugar de qualquer mod (nome completo, ex.: `'mineclaude:lobby'`). */
+  disable(name: FullName): void;
+  /** Apelido de `disable`. */
+  remove(name: FullName): void;
+  /** Troca um lugar pelo seu. */
+  replace(name: FullName, place: PlaceType): void;
 }
 // ------------------------------------------------- primeira sessão de uma conta (ctx.progress.firstSession)
 /**
@@ -2605,7 +2883,7 @@ export interface PlayerParty {
  * NENHUM texto é do motor: toda linha vem dos ganchos.
  */
 export declare class PartyType {
-  /** O sentido que o MOTOR lê neste grupo, um por jogo: `'queue'` é "o grupo que entra junto na fila e fica no mesmo time". */
+  /** Um papel do MOTOR que este grupo toma, um grupo por papel no jogo. `'queue'` era "o grupo que entra junto na fila e fica no mesmo time"; o motor não pergunta mais por ele (as partidas saíram em 2026-12-07). */
   role?: 'queue' | (string & {}) | null;
   /** Quantos cabem, contando o líder (padrão 4). */
   max?: number;
@@ -2642,12 +2920,9 @@ export interface ShowcasePointEvent {
   readonly world: WorldApi;
   /** O spawn do mundo. */
   readonly spawn: { readonly x: number; readonly y: number; readonly z: number };
-  /** O spawn do lobby. */
-  readonly lobby: { readonly x: number; readonly y: number; readonly z: number };
+
   /** Quem está jogando agora. */
   readonly players: Iterable<PlayerApi>;
-  /** A geometria do motor: a área de partida com mais gente agora, ou `null` sem ninguém jogando. */
-  busiestMatch(): { readonly x: number; readonly y: number; readonly z: number } | null;
 }
 /** O que uma cena recebe no `camera` (navegador) para voar a câmera sobre o ponto. */
 export interface ShowcaseCameraEvent {
@@ -2717,601 +2992,6 @@ export interface SystemsApi {
 export interface ChainOptions { priority?: number }
 /** Os embrulhos de `wrap`: cada gancho recebe os argumentos dele e, por último, `previous`. */
 export type ChainWrappers<T> = { [K in keyof T as T[K] extends (...a: any[]) => any ? K : never]?: T[K] extends (...a: infer A) => infer R ? (...a: [...A, previous: (...a: A | []) => R]) => R : never };
-// ---------------------------------------------------------------- salas e minigames (ctx.rooms)
-
-/** Um bloco do mapa de uma sala: `block` é o nome (`'snow'` vale `'mineclaude:snow'`). */
-export interface RoomCell { x: number; y: number; z: number; block: string }
-/** Lista de blocos: `[{ x, y, z, block }, ...]` ou plana, `[x, y, z, 'block', x, y, z, 'block', ...]` (mais barata para arenas grandes). */
-export type RoomCells = RoomCell[] | Array<number | string>;
-/** O pedaço do mundo que a sala pode tocar: uma caixa (a arena e a folga em volta). Escrever fora dela lança. */
-export interface RoomWorld {
-  readonly box: { readonly x0: number; readonly x1: number; readonly y0: number; readonly y1: number; readonly z0: number; readonly z1: number };
-  contains(x: number, y: number, z: number): boolean;
-  /** O nome completo do bloco, ou `null` fora da caixa. */
-  getBlock(x: number, y: number, z: number): string | null;
-  /** O que o motor sabe da célula (para planejar em volta dela: uma explosão que poupa o esqueleto, uma jaula sobre laje), ou `null` fora da caixa. */
-  info(x: number, y: number, z: number): { readonly name: string; readonly air: boolean; readonly solid: boolean; readonly liquid: boolean; readonly unbreakable: boolean; readonly container: boolean; /** Altura do topo do bloco (1 = cheio). */ readonly top: number; /** `blastResistance` do bloco (0 = não resiste). */ readonly blastResistance: number } | null;
-  /**
-   * O CHUNK desta célula tem alguma edição salva? A sala cujo mapa não é construído uma vez, mas escrito e apagado
-   * enquanto se joga (um lote por jogador: o Magnata), pergunta isso no boot antes de tocar em nada: ler uma célula de
-   * um chunk que ninguém nunca editou o GERARIA, e uma sala com dezenas de áreas geraria dezenas deles por nada.
-   */
-  edited(x: number, y: number, z: number): boolean;
-  /** O texto da placa nesta célula, ou `null`. */
-  getSign(x: number, y: number, z: number): string | null;
-  /**
-   * Escreve o texto da placa nesta célula (a célula tem de ter uma placa: a sala a pôs ali), até 48 caracteres.
-   * O mesmo texto de novo não muda nada e `null` esquece o texto; devolve se mudou. A sala cujas placas são a TELA
-   * dela (as placas de preço de um lote do Magnata) as reescreve a cada compra.
-   */
-  setSign(x: number, y: number, z: number, text: string | null): boolean;
-  setBlock(x: number, y: number, z: number, block: string): number;
-  /** Devolve quantas células mudaram; quem está perto recebe as mudanças. */
-  setBlocks(list: RoomCells): number;
-  /** Preenche o paralelepípedo entre dois cantos. */
-  fill(a: Pos, b: Pos, block: string): number;
-}
-export interface RoomTeam { readonly index: number; readonly name: string; readonly color: string; /** Quem do time está de pé. */ readonly players: PlayerApi[]; /** Todos do time, também quem já foi eliminado (vencem junto: `room.win(team.members)`). */ readonly members: PlayerApi[] }
-/** Preço ou entrega da loja: o par `[item, quantidade]` (lista solta para o JS puro não precisar de cast; `'iron_ingot'` vale `'mineclaude:iron_ingot'`). */
-export type ShopStack = ReadonlyArray<string | number>;
-/** Uma oferta da loja da partida: paga `price`, recebe `give` (tudo ou nada). `key` é o que se digita depois do comando (`/comprar pao`). */
-export interface RoomShopOffer { key: string; name: string; price: ShopStack; give: ShopStack[]; /** Item desenhado na linha (padrão: o primeiro de `give`). */ icon?: string }
-/** Uma melhoria do TIME de quem compra: `prices[n]` é o preço do nível n+1; vale até o fim da partida. `max` é o que o comando diz no último nível. */
-export interface RoomShopUpgrade { key: string; name: string; icon: string; prices: ShopStack[]; desc?: string; max?: string }
-/**
- * A loja da partida (`MinigameType.shop`). O motor faz o resto: registra o comando (`command`, padrão `comprar`; jogos podem dividir o mesmo nome),
- * manda a tabela ao navegador (o botão 🛒, a tecla da ação `shop` e o painel são do jogo base: o mod não precisa de cliente), cobra o preço, entrega os
- * itens (sem o preço ou sem espaço nada muda) e guarda o nível das melhorias de cada time. `upgrades` pede `teams`.
- */
-export interface RoomShopDef { /** Nome do comando, sem barra (padrão `comprar`). */ command?: string; /** A linha do `/ajuda`. */ help?: string; /** Título do painel (padrão `🛒 Loja`). */ title?: string; /** Linha de dica sob o título. */ hint?: string; /** Título da parte das melhorias (padrão `⬆ Melhorias do time`). */ upgradesTitle?: string; offers: RoomShopOffer[]; upgrades?: RoomShopUpgrade[] }
-/** `room.shop`: os níveis das melhorias de cada time nesta partida. */
-export interface RoomShop {
-  /** O nível da melhoria `key` do time (0 = não comprada). */
-  level(team: number, key: string): number;
-  /** Todos os níveis do time: `{ chave: nível }`. */
-  levels(team: number): Record<string, number>;
-  /** Põe o nível (0 até o máximo) e manda a loja de novo a quem do time está de pé: uma melhoria que se gasta volta a 0 e pode ser comprada outra vez. */
-  setLevel(team: number, key: string, level: number): void;
-  /** O preço de uma oferta, ou do nível `level` (1 = o primeiro) de uma melhoria, como a loja diz no chat: `2× Diamante`. */
-  priceText(key: string, level?: number): string;
-}
-export interface RoomTimer { cancel(): void }
-/** O loot de um baú: o nome de uma tabela registrada (`'mod:nome'`) ou uma lista `[[item, min, max, peso], ...]`. */
-export type ChestLoot = string | ReadonlyArray<ReadonlyArray<string | number>>;
-/** A sala de UMA partida (`e.room`): o que o motor guarda por você. Acaba junto com a partida. */
-export interface RoomMobOptions { pen?: boolean; goal?: { x: number; y: number; z: number; near?: number }; speed?: number; damage?: number; noPath?: boolean; noJump?: boolean; noKnockback?: boolean; immortal?: boolean }
-export interface Room {
-  /** `modid:path`. */
-  readonly id: string;
-  /** A chave da sala (o `path` do registro): também o que `player.room` diz de quem joga. */
-  readonly key: string;
-  readonly name: string;
-  /** Quem está de pé (os bots de treino também: `player.bot`). */
-  readonly players: PlayerApi[];
-  /** Todos que largaram na partida, na ordem da largada (o `index` do `spawnPoint`), mesmo os que já saíram. */
-  readonly participants: PlayerApi[];
-  /** A contagem da fila, em segundos (um jogo pode escalar os próprios tempos por ela). */
-  readonly countdown: number;
-  /** Quem foi eliminado e assiste até o fim (só com `spectate = true`). */
-  readonly spectators: PlayerApi[];
-  /** Os times da partida (vazio sem `teams`). */
-  readonly teams: RoomTeam[];
-  /** A arena: centro, piso (`y`), meia largura (`r`, só nas arenas fixas) e a caixa. */
-  readonly area: { readonly x: number; readonly y: number; readonly z: number; readonly r: number | null; readonly box: RoomWorld['box'] };
-  /** O mundo desta sala, limitado à caixa da arena. */
-  readonly world: RoomWorld;
-  /** Estado livre do mod para esta partida (nasce `{}`, some no fim). */
-  readonly data: Record<string, any>;
-  /** A fase em que a partida está (`'playing'` até o mod trocar): só o mod lê, para organizar o jogo. */
-  readonly phase: string;
-  setPhase(name: string): void;
-  /** Milissegundos desde a largada. */
-  readonly elapsed: number;
-  readonly active: boolean;
-  /** Mensagem de chat para quem está na partida (de pé e assistindo). `options.title`/`vote`: ver `ChatExtras`. */
-  broadcast(text: Text, options?: ChatExtras): void;
-  /** Uma vez, daqui a `seconds` (0..3600; conferido a cada ~0,25 s). Todos acabam com a partida. */
-  timer(seconds: number, fn: (e: { room: Room; server: ServerApi }) => void): RoomTimer;
-  /** O clarão de golpe de um jogador (o piscar vermelho que todo cliente desenha) para quem está perto, sem dano nenhum. */
-  flash(p: PlayerApi): void;
-  /** Texto para o lobby inteiro (as linhas de resultado que todo modo diz; bots e o mundo ficam de fora). */
-  announce(text: string, options?: ChatExtras): void;
-  /** Protege o bloco: ninguém o quebra (nem numa sala `editable`) até `unlock`. Os baús montados em `buildArena` já nascem protegidos. */
-  lock(x: number, y: number, z: number): void;
-  unlock(x: number, y: number, z: number): void;
-  /** O bloco está protegido (`lock`, o esqueleto de `protectBlocks`/`protectBuilt`, os baús montados)? */
-  isLocked(x: number, y: number, z: number): boolean;
-  /**
-   * Um mob desta partida (`type`: `'zombie'` ou `'mod:chave'`) em `pos` (dentro da caixa da sala). `{ pen: true }` o prende à caixa da sala e ele nunca
-   * some por distância nem queima de dia (os zumbis do Bloco da Sorte). `goal: { x, y, z, near? }`: sem jogador a até `near` blocos ele anda até lá (o Cristal da
-   * Defesa); `speed` (fator), `damage` (do toque), `noPath`, `noJump`, `noKnockback`, `immortal`: o mesmo de `MobInfo.setFlags`. Os golpes nele e a morte dele chegam em
-   * `onMobHit` / `onMobDeath` do jogo. O motor tira todo mob da partida quando ela acaba. Devolve o MobInfo, ou `null`.
-   */
-  spawnMob(type: string, pos: Pos, opts?: RoomMobOptions): MobInfo | null;
-  /** O fim de um jogo cooperativo perdido (o Cristal caiu): sem vencedor, mas conta derrota no `/stats` e no log da partida. */
-  defeat(): void;
-  /** Os mobs vivos que esta sala criou, cada um um MobInfo novo (posição e vida de agora). */
-  readonly mobs: MobInfo[];
-  /**
-   * Enche o baú de `pos` (um bloco desta sala). `loot` é o nome de uma tabela de loot registrada (`'mod:nome'`, ctx.loot, espalhada em
-   * espaços livres) ou uma lista `[[item, min, max, peso], ...]` (4 a 7 pilhas em espaços sorteados, a mesma conta dos baús das
-   * masmorras do jogo). Quem está com o baú aberto vê na hora.
-   */
-  fillChest(pos: Pos, loot: ChestLoot): void;
-  /** Um item no chão da arena, parado (sem arremesso) e já pegável: um gerador, um prêmio. O motor tira todo item da arena no fim. `false` fora da sala. */
-  dropItem(pos: Pos, item: string, n?: number): boolean;
-  /** Quantos itens (unidades, não pilhas) estão no chão a até `radius` de `pos` em cada eixo; com `item`, só daquele. */
-  dropsNear(pos: Pos, radius: number, item?: string): number;
-  /** A loja desta partida (`MinigameType.shop`): os níveis das melhorias dos times. `null` num jogo sem loja. */
-  readonly shop: RoomShop | null;
-  /** Pontos da partida; a lista vai para o log do fim se o jogo não tiver `scoreboard()`. */
-  readonly score: { get(p: PlayerApi): number; set(p: PlayerApi, n: number): void; add(p: PlayerApi, n?: number): number; ranking(): Array<{ player: PlayerApi; score: number }> };
-  /** O índice do time do jogador na partida (`null`: sem time). */
-  teamOf(p: PlayerApi): number | null;
-  /** Troca o jogador de time no meio da partida; a cor nova vai para todos da partida. O kit não muda sozinho: chame `giveKit(p)`. */
-  setTeam(p: PlayerApi, team: number): void;
-  /** Dá de novo, agora, o kit do jogo (`giveKit`) a quem está na partida: inventário esvaziado e vida/fome cheias (o kit de um papel novo). */
-  giveKit(p: PlayerApi): void;
-  /** Quem espera para renascer (`canRespawn`): `at` = quando caiu, `until` = quando volta (ms desde 1970). */
-  readonly waiting: Array<{ player: PlayerApi; at: number; until: number }>;
-  /** Tira da partida (vai ao lobby, ou assiste com `spectate`); a partida acaba sozinha quando sobra um (ou um time). */
-  eliminate(p: PlayerApi, why?: string): void;
-  /** Encerra com vitória: o motor anuncia, e soma a vitória (as mesmas regras de todo modo). */
-  win(winners: PlayerApi | PlayerApi[] | { team: number }): void;
-  /** Encerra sem vencedor (empate, derrota). */
-  end(): void;
-  /** Esta partida dura `seconds` a partir de agora (testes que fixam a duração, `MATCH_ROUND_MS`, mandam). */
-  setDuration(seconds: number): void;
-  /** O empurrão do golpe nesta sala (só com golpe que não machuca: `pushFactor`). */
-  setPushFactor(factor: number): void;
-  /** O Destaque do Dia: `table` tem os números do jogo; volta a mesma tabela (ou uma cópia com o número virado) e o texto da virada. */
-  todayRules<T extends Record<string, number>>(table: T): { rules: T; twist: string | null };
-  /** A frase da virada para o fim da mensagem de largada (` ⭐ Destaque do dia: ...`), ou `''`. */
-  readonly twistText: string;
-  /** Quebra o bloco como se o jogador (ou bot) tivesse batido nele: as regras do motor valem. */
-  breakBlock(p: PlayerApi, x: number, y: number, z: number): void;
-}
-/** O que todo gancho recebe. */
-export interface RoomEvent { readonly room: Room; readonly server: ServerApi }
-export interface RoomPlayerEvent extends RoomEvent { readonly player: PlayerApi }
-export interface RoomSpawnEvent extends RoomPlayerEvent {
-  /** A posição do jogador na largada (0..count-1). */
-  readonly index: number;
-  readonly count: number;
-  /** O time do jogador (índice) ou `null`. */
-  readonly team: number | null;
-  readonly teamCount: number;
-  /** Quantos há no time dele. */
-  readonly teamSize: number;
-  /** O lugar dele dentro do time (0, 1, 2... na ordem em que entraram; `-1` sem time): não muda quando um colega é eliminado. */
-  readonly teamIndex: number;
-}
-export interface RoomBlockEvent extends RoomPlayerEvent { readonly pos: Pos; readonly block: string | null }
-/**
- * Um minigame como classe (o motor de partidas do jogo, em mods). `ctx.rooms.register('spleef', new Spleef())`: a chave é o `path`
- * (`[a-z][a-z0-9_]{1,23}`), vira o comando `/spleef` (entra e sai da fila), o contador de vitórias e o `player.room` de quem joga.
- * O motor cuida da fila, da contagem, dos times, do mapa reservado, do inventário guardado e devolvido, do placar no chat, do
- * espectador, do bot de treino, do fim e da revanche. O mod só descreve o jogo: campos e ganchos.
- */
-export declare class MinigameType {
-  /** Nome do jogo (1..40). */
-  name: string;
-  description?: string;
-  /** A linha do `/ajuda` (padrão: `/<cmd> — entra (ou sai) da fila ...`). */
-  help?: string;
-  /** Emoji do cartão no painel do lobby. */
-  icon?: string;
-  /** Padrão `/<path>`. */
-  command?: string;
-  /** Gênero do nome para as frases ("fila do Spleef", "fila da Arena"): `'o'` (padrão) ou `'a'`. */
-  article?: ('o' | 'a' | 'os' | 'as') | any /* tipo aberto: aceita a forma declarada acima ou uma equivalente */;
-  /** Quantos jogadores (padrão 2 a 8). */
-  min?: number;
-  max?: number;
-  /** Com fila de espera: começa com esta quantidade depois de um tempo (treino de quem está sozinho, só para modo de pontos). */
-  minAfter?: number;
-  /** Times (0 = cada um por si; 2..4). Quem joga em grupo cai no mesmo time. */
-  teams?: number;
-  /** Nome e cor (`#rrggbb`) de cada time, no lugar dos quatro do motor (Vermelho, Azul...): um item por time. A cor é a que todo cliente da partida pinta no jogador. */
-  teamDefs?: Array<{ name: string; color: string }>;
-  /** Todos largam neste time (índice) em vez de divididos: os outros começam vazios e ganham gente por `room.setTeam` (A Praga). */
-  startTeam?: number;
-  /** Segurar o fim "sobrou um time de pé": `true` = a partida não acaba por isso agora (antes do sorteio da Praga, todos são um time só). */
-  holdEnd?(e: RoomEvent): boolean;
-  /** Segundos da contagem (padrão: a do servidor, 40). */
-  countdown?: number;
-  /** Segundos da partida (5..3600, padrão 180). No fim o desempate é `tiebreak` e, sem ele, mais gente de pé, mais vida, mais abates. */
-  duration?: number;
-  /** Dano e PvP na sala (o mesmo time nunca se fere). */
-  pvp?: boolean;
-  /** O golpe de jogador não tira vida: só empurra, com esta força vezes a normal (Block Sumo). */
-  pushFactor?: number;
-  /** Quem é eliminado assiste até o fim em vez de ir ao lobby. */
-  spectate?: boolean;
-  /** Sozinho na fila, um bot de treino completa a partida. */
-  bots?: boolean;
-  /** Quem está vivo coloca e quebra blocos dentro da própria arena (`canBreak`, `canEditAt` e `onBlockBreak` regulam). */
-  editable?: boolean;
-  /** Jogam no modo criativo e com voo (blocos infinitos, sem dano); o motor desliga os dois na saída. */
-  creative?: boolean;
-  /** Tudo que `buildArena` monta é o esqueleto do mapa: ninguém quebra (com `editable`, o que o jogador põe depois quebra). */
-  protectBuilt?: boolean;
-  /** Só estes blocos do que `buildArena` monta são o esqueleto do mapa (ninguém quebra); o resto quebra. Nomes curtos (`'bedrock'`). */
-  protectBlocks?: string[];
-  /** A trégua: `false` = o golpe, a flecha ou a explosão não ferem `victim` agora (`attacker` é `null` sem jogador). */
-  canPvp?(e: RoomEvent & { readonly victim: PlayerApi; readonly attacker: PlayerApi | null }): boolean | void;
-  /** Um mob criado por `room.spawnMob` levou um golpe (`attacker`: o jogador, ou `null`). Já com `noKnockback` o golpe não o empurra. */
-  onMobHit?(e: RoomEvent & { readonly mob: MobInfo; readonly attacker: PlayerApi | null }): void;
-  /** Um mob criado por `room.spawnMob` morreu de dano (`killer`: o jogador, ou `null`). Não dispara quando o jogo o tira com `mob.remove()`. */
-  onMobDeath?(e: RoomEvent & { readonly mob: MobInfo; readonly killer: PlayerApi | null }): void;
-  /** Cooperativo: todos no mesmo time contra o servidor (`teams = 1`). A partida só acaba por `room.win(...)`, `room.defeat()` ou com ninguém de pé; a vitória é paga uma vez por pessoa. */
-  coop?: boolean;
-  /** O bot de treino eliminado sai de vez (sem a volta do piso de duração do treino): para jogo em que bot esperando atrapalharia (Batata Quente). */
-  noTrainingFloor?: boolean;
-  /** Comandos do jogo (`/nota`): valem no lobby e nas partidas e aparecem no `/ajuda` junto do comando de entrar. `e.room` é a partida do jogador (ou `null`). */
-  commands?: Record<string, { help: string; /** Só administradores (o `/pragazero` de teste). */ admin?: boolean; run(e: { player: PlayerApi; args: string[]; reply(text: Text): void; room: Room | null }): void }>;
-  /** A loja da partida: ofertas e melhorias de time. O motor cuida do comando, do painel no navegador, da compra e dos níveis (ver `RoomShopDef`). */
-  shop?: RoomShopDef;
-  /** Loja: o que a oferta entrega a ESTE jogador, no lugar do `give` dela (a lã do time de quem compra). Nada = o `give` da tabela. */
-  shopGive?(e: RoomPlayerEvent & { readonly team: number | null; readonly offer: { readonly key: string; readonly name: string }; readonly give: ShopStack[] }): ShopStack[] | void;
-  /** Loja: o time `team` subiu a melhoria `key` para `level` (já pago; antes do aviso ao time). É aqui que a melhoria passa a valer. */
-  onShopUpgrade?(e: RoomPlayerEvent & { readonly team: number; readonly key: string; readonly level: number }): void;
-  /**
-   * O dano que um jogador da partida vai levar: devolva o novo valor (nada = não muda). `cause` é o tipo do dano (`'pvp'`, `'arrow'`, `'explosion'`, `'fall'`...),
-   * `attacker` o jogador que causou (ou `null`) e `held` o que ele tem na mão (`tool`: `'sword'`, `'pickaxe'`... ou `null`). Roda antes da armadura.
-   */
-  modifyDamage?(e: RoomPlayerEvent & { readonly amount: number; readonly cause: string; readonly attacker: PlayerApi | null; readonly held: { readonly item: string; readonly tool: string | null } | null }): number | void;
-  /** Só para testes: uma linha com o estado da partida, que o comando de teste do servidor (`/geradores`, `TEST_COMMANDS`) mostra a quem está nela. */
-  debugState?(e: RoomEvent): string | null | void;
-  /** O passo do `onFastTick`, em ms (50 a 250; padrão 50). */
-  tickMs?: number;
-  /** Bots: segundos sozinho na fila até o bot de treino entrar (padrão: o do servidor). */
-  botFillSeconds?: number;
-  /** Segundos esperando para renascer (com `canRespawn`; 0,1 a 60, padrão 5). */
-  respawnSeconds?: number;
-  /** Lugar no painel do lobby (menor primeiro; padrão 1000, depois dos jogos de cartão fixo). */
-  order?: number;
-  /** Arena FIXA (existe no mundo o tempo todo, como o lobby): centro = o do lobby + (dx, dz), piso em y, meia largura r. Pede `buildFixedArea`. Sem ela, cada partida usa um dos mapas reservados do motor. */
-  area?: { dx: number; dz: number; y: number; r: number };
-
-  /** Arena fixa: monta o mapa uma vez por boot (idempotente). `e.world` é a caixa da arena com folga. */
-  buildFixedArea?(e: { readonly server: ServerApi; readonly area: { x: number; y: number; z: number; r: number }; readonly world: RoomWorld }): void;
-  /** Largada: monta o mapa (devolva a lista de blocos, ou escreva em `e.room.world` e não devolva nada). */
-  buildArena?(e: RoomEvent): RoomCells | void;
-  /** Fim: devolve o mapa ao original (padrão: esvazia a caixa inteira). */
-  clearArena?(e: RoomEvent): void;
-  /** Onde cada jogador nasce. */
-  spawnPoint?(e: RoomSpawnEvent): Pos;
-  /** Os itens da largada. Se existir, o motor antes esvazia inventário, armadura e mão esquerda e enche vida e fome; use `player.setItem` (armadura nos slots 200..203). */
-  giveKit?(e: RoomPlayerEvent & { /** O time de quem recebe o kit (índice) ou `null`: o kit pode depender dele. */ readonly team: number | null }): void;
-  /** Abaixo desta altura o jogador "caiu" (padrão: o piso menos 3; `-Infinity` = ninguém cai). */
-  fallLevel?(e: RoomEvent): number;
-  /**
-   * O texto de largada (padrão: o nome em maiúsculas, que também vira o aviso grande). Devolva um texto, ou
-   * `{ text, title }` para declarar também o aviso grande da largada (`title.big` a palavra em maiúsculas, `title.small` o
-   * resto): sem `title` a largada fica só no chat.
-   */
-  startMessage?(e: RoomEvent): string | { text: string; title?: { big: string; small?: string } };
-  /** A partida largou: já está tudo montado, todos no lugar. */
-  onStart?(e: RoomEvent): void;
-  /** Depois de cada jogador ser levado ao lugar dele na largada. */
-  onJoin?(e: RoomPlayerEvent): void;
-  /** A cada passo (~0,25 s) enquanto a partida dura. */
-  onTick?(e: RoomEvent & { readonly now: number }): void;
-  /** O fim, por qualquer caminho, ainda com todos na partida. */
-  onEnd?(e: RoomEvent): void;
-  /** O jogador saiu da partida (fim, eliminado, /lobby, caiu a conexão). */
-  onLeave?(e: RoomPlayerEvent): void;
-  /** Quem morre aqui não morre de verdade. `true` = espera `respawnSeconds` parado e volta; `false`/ausente = é eliminado. */
-  canRespawn?(e: RoomPlayerEvent): boolean;
-  /** Um golpe de jogador que valeu (os dois vivos na partida). */
-  onPlayerHit?(e: RoomEvent & { readonly attacker: PlayerApi; readonly victim: PlayerApi }): void;
-  /** O desempate quando o tempo acaba: `{ winners, why }`, `{ team, why }` ou nada (cai na regra padrão). */
-  tiebreak?(e: RoomEvent): { winners: PlayerApi[]; why?: string } | { team: number; why?: string } | null | void;
-  /** O placar do fim para o log (nome e número); padrão: `room.score`. */
-  scoreboard?(e: RoomEvent): Array<{ name: string; n: number }>;
-  /** `false` recusa quebrar este bloco da arena (só com `editable`). */
-  canBreak?(e: RoomBlockEvent): boolean | void;
-  /**
-   * Depois de um bloco da arena ser quebrado (só com `editable`). Devolver **`true`** quer dizer "esta quebra é
-   * minha, já resolvi": o motor para aí — sem drop, sem levar o que estava em cima do bloco e sem gastar a
-   * ferramenta (é o que o Bloco da Sorte faz). Sem retorno, o motor segue como sempre.
-   */
-  onBlockBreak?(e: RoomBlockEvent): boolean | void;
-  /** `false` recusa colocar, quebrar e usar naquele lugar (só com `editable`). */
-  canEditAt?(e: RoomPlayerEvent & { readonly pos: Pos }): boolean | void;
-  /** `true` quebra o bloco na hora e sem item (a neve do Spleef); vale na arena fixa, dentro do lobby protegido. */
-  instantBreak?(e: RoomBlockEvent): boolean;
-  /** O loot de cada baú montado em `buildArena` (`e.pos`): tabela registrada ou lista (ver `Room.fillChest`); nada = baú vazio. Sorteado na largada. */
-  chestLoot?(e: RoomEvent & { readonly pos: Pos }): ChestLoot | null | void;
-  /** Um passo mais curto que o de ~0,25 s do motor, para cada partida em andamento (a cada `tickMs`; padrão 50 = 20 Hz): TNT Run. */
-  onFastTick?(e: RoomEvent & { readonly now: number }): void;
-  /**
-   * Bots: com quem o bot se importa neste passo. Devolva a lista de alvos (vazia = sem alvo: não anda até ninguém e não bate, para o
-   * gancho mandá-lo para outro lugar com `e.setGoal`); nada = o padrão (`e.foes`, quem está mais perto). `e.setGoal({ x, z } | null)` é o
-   * ponto para onde o bot anda; `e.atHole()` diz que ele parou na beira de um buraco.
-   */
-  botFoes?(e: RoomEvent & { readonly bot: PlayerApi; readonly foes: PlayerApi[]; /** O alcance do golpe do bot, em blocos. */ readonly reach: number; getGoal(): { x: number; z: number } | null; setGoal(pos: { x: number; z: number } | null): void; atHole(): boolean }): PlayerApi[] | void;
-  /** Bots: o chão de onde o bot foge da borda (`null` = sem borda). Padrão: centro da arena, meia largura 4,5. */
-  botArena?(e: RoomEvent): { x: number; z: number; half: number } | null;
-  /** Bots: o que o bot faz além de andar e bater. `e.delay(ms)` já é mais longo contra o novato. */
-  /** `setGoal({ x, z } | null)`: o ponto para onde o bot anda. `route(x)`: o caminho pela linha do meio da área até esse x (ilhas, passarela, pedestais). `bridge()`: põe uma lã do kit onde falta chão (devolve se pôs). `breakNear({ x, y, z })`: quebra o bloco-alvo se estiver ao alcance (com espera entre as tentativas; pelas mesmas regras do jogador, `canBreak` incluído). */
-  botAction?(e: RoomEvent & { readonly bot: PlayerApi; readonly foes: PlayerApi[]; delay(ms: number): number; setGoal(pos: { x: number; z: number } | null): void; route(x: number): void; bridge(): boolean; breakNear(pos: Pos): boolean }): void;
-}
-// ---------------------------------------------------------------- salas SEM fila (SoloRoomType)
-
-/** Um recorde da conta de uma sala sem fila. A chave no `records` é o CAMPO DA CONTA, que nunca muda (dado salvo). */
-export interface SoloRecordDef {
-  /** `'lower'` para tempo (menor é melhor), `'higher'` para altura ou sequência. */
-  better: 'lower' | 'higher';
-  /** Como o valor é escrito na placa, no `/top hoje` e no chat: `(ms) => '12,34 s'`. */
-  text(value: number): string;
-  /** O valor é inteiro (uma altura, uma contagem): lixo com casa decimal não conta. */
-  integer?: boolean;
-  /** Guarda também a melhor marca do DIA (o `/top hoje`, B-615). */
-  daily?: boolean;
-}
-/** Uma página de uma placa: o recorde que ela mostra e os títulos. */
-export interface SoloBoardPage { record: string; title: string; /** O título no `/top hoje` (sem ele, o recorde não entra lá). */ dailyTitle?: string }
-/**
- * Uma placa da sala: uma PILHA de páginas, e vale a primeira que tem alguém (A Subida mostra o tempo das etapas todas;
- * sem ninguém, o cume da etapa 1; sem ninguém, quem subiu mais). `sign` a põe na parede do lobby, no centro mais (dx, dz).
- */
-export interface SoloBoardDef { sign?: { dx: number; dz: number }; pages: SoloBoardPage[] }
-/**
- * Uma lista do `/top` da sala: `/top <arg>` imprime o ranking de um recorde dela. `arg` é o padrão que o argumento tem
- * de casar (aceita acento e `|`, então `'sequencia|sequência'` é uma lista só); o motor casa o texto inteiro, sem
- * diferenciar maiúsculas. Argumento que nenhuma sala reivindica segue para os ramos do próprio `/top`.
- */
-export interface SoloTopDef {
-  arg: string;
-  record: string;
-  /** O título do bloco (até 60). */
-  title: string;
-  /** A linha de quando ninguém tem o recorde ainda (até 160). */
-  empty: string;
-  /** Como um lugar é escrito: `(v) => '7 abates seguidos'`. */
-  line(value: number): string;
-}
-/** Os recordes da sala vistos de dentro dela (`room.records`). */
-export interface SoloRecords {
-  /** O recorde deste jogador, ou `null` (quem não tem, e quem não tem conta). */
-  get(player: PlayerApi, record: string): number | null;
-  /**
-   * Grava `value`: escreve a conta só quando é recorde e escreve sempre a marca do dia. `serverBest` é o melhor do
-   * servidor (só é contado quando lido).
-   */
-  save(player: PlayerApi, record: string, value: number): { readonly best: boolean; readonly previous: number | null; readonly serverBest: boolean };
-  /** As n melhores contas neste recorde, sem conta banida; empate pelo nome. */
-  top(record: string, n?: number): Array<{ name: string; value: number }>;
-}
-/** A sala sem fila (`e.room`): dura o servidor todo, não uma partida. */
-export interface SoloRoom {
-  /** `modid:path`. */
-  readonly id: string;
-  /** A chave da sala (o `path` do registro): também o que `player.room` diz de quem está nela. */
-  readonly key: string;
-  readonly name: string;
-  /** O centro do lobby e o piso dele: é daqui que contam os (dx, dz) de `box`, de `sign` e das placas. */
-  readonly lobby: { readonly x: number; readonly y: number; readonly z: number };
-  /** O mundo desta sala, limitado à caixa dela (`null` numa sala que não constrói nada). */
-  readonly world: RoomWorld | null;
-  /** As ÁREAS que esta sala tem no mundo (`areas`), em coordenadas do mundo. */
-  readonly areas: SoloAreas;
-  /** O piscar vermelho de um jogador (o que todo navegador desenha ao apanhar), para quem está perto, SEM dano nenhum. */
-  flash(player: PlayerApi): void;
-  /** Quem está na sala agora. */
-  readonly players: PlayerApi[];
-  /** Quantos estão na sala agora (é o que o cartão do painel mostra). */
-  readonly count: number;
-  /** O jogador está na sala agora? `false` para quem saiu do jogo (nunca lança: ver `online`). */
-  has(player: PlayerApi): boolean;
-  /**
-   * O jogador ainda está conectado? A sala guarda o jogador de quem estava jogando (cair a conexão não avisa ela), e o
-   * fim de uma partida precisa saber quem ficou: a vitória, a jogada e as Metas do Dia de uma sala com `stats` só
-   * contam para quem não saiu.
-   */
-  online(player: PlayerApi): boolean;
-  /** Onde o jogador está, para o comando de chat: `'world'`, `'lobby'`, `'here'` (já nesta sala) ou `'other'` (jogando). */
-  where(player: PlayerApi): 'world' | 'lobby' | 'here' | 'other';
-  /** A recusa padrão do comando (o Mundo pede o lobby; outro jogo responde "Você já está jogando"). `true` quando recusou. */
-  refuse(player: PlayerApi): boolean;
-  /** Põe o jogador na sala com o estado vazio (de novo, para quem já está: o estado começa outra vez). */
-  enter(player: PlayerApi): void;
-  /** Manda o jogador de volta ao lobby e joga o estado dele fora. */
-  toLobby(player: PlayerApi): void;
-  /** O estado livre da corrida deste jogador (objeto vazio na primeira vez; `enter` recomeça, sair joga fora). */
-  state(player: PlayerApi): Record<string, any>;
-  /**
-   * O jogador sai da sala como o `/lobby` faz: os ganchos de saída de toda sala rodam (as filas do lobby, o kit e o
-   * estado desta) e ele lê "De volta ao lobby.". O `toLobby` é a saída calada, da sala que não tem nada a desfazer.
-   */
-  leave(player: PlayerApi): void;
-  /** Tira o jogador das filas e dos convites do lobby — o que entrar numa sala significa (os mesmos ganchos do `/mundo`). */
-  leaveQueues(player: PlayerApi): void;
-  /** Dá o kit da sala (`giveKit`) a este jogador agora, do zero (vida e fome cheias). */
-  giveKit(player: PlayerApi): void;
-  /** Tira o kit agora: nada na mochila, vida e fome cheias (sair da sala já faz isso sozinho). */
-  clearKit(player: PlayerApi): void;
-  /**
-   * B-127/B-165: o jogador espera para voltar. Não apanha, não bate, não edita, não pega item e fica flutuando onde
-   * está (sem cair) — é como uma sala estaciona quem morreu até a vez dele. `false` devolve ele ao jogo; sair da sala
-   * limpa de qualquer jeito.
-   */
-  setWaiting(player: PlayerApi, on: boolean): void;
-  waiting(player: PlayerApi): boolean;
-  /**
-   * O jogador anda DEVAGAR e sem correr, o mesmo passo do escudo levantado: o servidor o segura em 5 blocos/s e o
-   * navegador anda a 3. É o que uma sala precisa para carregar alguma coisa pesada — no Magnata, o ovo de outro
-   * jogador. Sair da sala, por qualquer caminho, desliga sozinho.
-   */
-  setSlow(player: PlayerApi, on: boolean): void;
-  slow(player: PlayerApi): boolean;
-  /**
-   * B-605: joga fora os itens no chão e os mobs da caixa da sala — a coluna inteira dela, em qualquer altura, porque o
-   * que cai do mapa pousa embaixo e duraria minutos. A sala que estava vazia e ganha o primeiro jogador chama. Devolve
-   * quantos itens saíram.
-   */
-  sweep(): number;
-  /** Texto para todos fora do Mundo (o lobby e toda sala), sem `except`. */
-  announce(text: string, options?: { except?: PlayerApi } & ChatExtras): void;
-  /** Conta o evento das Metas do Dia desta sala (o nome do evento é a chave da sala). */
-  metaEvent(player: PlayerApi): void;
-  /** Avisa o jogador das capas que ele acabou de destravar (o motor faz isso sozinho depois de uma vitória). */
-  announceUnlocks(player: PlayerApi): void;
-  /** O desafio entre jogadores, quando a sala declarou `challenge`; `null` quando não declarou. */
-  readonly challenge: SoloChallenge | null;
-  /** Os bots de treino da sala, quando ela declarou `bots`; `null` quando não declarou. */
-  readonly bots: SoloBots | null;
-  /** As estatísticas de partida da sala, quando ela declarou `stats`; `null` quando não declarou. */
-  readonly stats: SoloStats | null;
-  /** A linha do log de uma partida desta sala (B-367). */
-  readonly log: SoloMatchLog;
-  /** Os recordes da conta desta sala. */
-  readonly records: SoloRecords;
-}
-/**
- * Os bots de treino de uma sala sem fila (`room.bots`, com `bots: true`): o mesmo mecanismo de um jogo com fila, só que
- * aqui é a SALA que diz quando um bot é preciso (não há fila para esperar). O motor cria o bot, guarda que ele é desta
- * sala (nunca anda pelo lobby e nada dele é salvo), dá o passo dele no tique dos bots (`onBotTick`) e trata a carência
- * do novato (B-193). Vitória contra bot é outra régua: quem decide é a sala.
- */
-export interface SoloBots {
-  /** Um bot de treino novo, de pé em `pos`, já jogador do servidor (a sala então o põe na sala: `room.enter`). */
-  add(pos: Pos): PlayerApi;
-  /** Tira o bot do jogo (o `room.toLobby` de um bot desta sala também). */
-  remove(player: PlayerApi): void;
-  /** Esse jogador é um bot de treino desta sala? */
-  has(player: PlayerApi): boolean;
-  /** Todos os que estão na sala agora e são bots dela. */
-  readonly all: PlayerApi[];
-  /**
-   * B-193: a carência do novato. Se nenhuma pessoa desta partida já venceu um treino DESTA sala, os bots começam
-   * parados por um tempo e depois batem e quebram mais devagar. A marca é da conta (`markTraining` grava).
-   */
-  soften(bots: PlayerApi[], humans: PlayerApi[]): void;
-  /** Grava na conta que este jogador já venceu um treino desta sala (daí em diante o bot é o de sempre). */
-  markTraining(player: PlayerApi): void;
-}
-/**
- * As estatísticas de uma PARTIDA desta sala na conta (`room.stats`, com `stats: true`): as mesmas que um jogo com fila
- * conta. Os contadores ficam sob a CHAVE da sala e o nome mostrado é o `name` dela (`/stats`, `/top vitorias`). Bot não
- * tem conta e não soma nada, aqui como lá.
- */
-export interface SoloStats {
-  /** B-609: uma partida a mais que a pessoa ENTROU nesta sessão (a linha que o log escreve na saída dela). */
-  entered(player: PlayerApi): void;
-  /** Uma vitória desta sala na conta (`/stats`, `/top vitorias` e a placa de vitórias do lobby). */
-  win(player: PlayerApi): void;
-  /** Uma partida JOGADA e, com `{ lost: true }`, também uma derrota: é o que o nível do modo no `/stats` conta. */
-  played(player: PlayerApi, options?: { lost?: boolean }): void;
-  /** O evento das Metas do Dia de partida jogada ("jogue N partidas"), o mesmo que um jogo com fila conta. */
-  matchMeta(player: PlayerApi): void;
-  /**
-   * B-213/B-857: quantos blocos na horizontal, do ponto onde o jogador largou, o motor conta como ter FEITO alguma
-   * coisa numa partida. É uma régua só para o servidor inteiro, então a sala que decide quem jogou lê daqui em vez de
-   * guardar um número próprio.
-   */
-  readonly movedBlocks: number;
-}
-/**
- * B-367: a linha do log de uma partida da sala (uma no começo e uma no fim, nunca uma por passo). O TEXTO é do motor,
- * então todo modo se lê igual no `docker logs` e no arquivo do dia.
- */
-export interface SoloMatchLog {
-  /** `players`/`bots` são quantos largaram; `area` é onde (um nome curto, ou nada para a área fixa); `names`, as pessoas (sem bot). */
-  start(e: { players: number; bots?: number; area?: string | null; names?: string[] }): void;
-  /** `result`: `{ winners, team, reason }`, ou `{ noWinner: 'empate' | 'derrota' | 'nenhum' | 'vazia' | 'saiu' | 'erro', reason }`. */
-  end(e: { players: number; bots?: number; ms: number; result?: { winners?: string[]; team?: string; reason?: string; noWinner?: string } }): void;
-}
-/**
- * O desafio entre jogadores (`room.challenge`): a porta de um 1v1 em que ninguém entra na fila. O motor guarda a mesa
- * de convites, joga fora o que venceu (`inviteMs`), segura a espera entre dois desafios para a MESMA pessoa
- * (`resendMs`), deixa de fora quem ignora o desafiante (B-083) e confere que os dois estão no lobby. Ele não fala
- * nada: cada chamada responde com um motivo e **a sala escreve a frase**.
- */
-export interface SoloChallenge {
-  /** Os tempos em vigor (o que `challenge` declarou, ou os padrões). */
-  readonly times: { readonly inviteMs: number; readonly resendMs: number };
-  /** Desafia quem se chama `name` em nome de `from`. `spam` = desafiou a mesma pessoa há menos de `resendMs`. */
-  send(from: PlayerApi, name: string):
-    | { ok: true; target: PlayerApi }
-    | { ok: false; reason: 'notfound'; target: null }
-    | { ok: false; reason: 'away'; target: PlayerApi }
-    | { ok: false; reason: 'spam'; target: PlayerApi; waitMs: number };
-  /** O desafio esperando este jogador, ou null (convite vencido ou de quem saiu já conta como nenhum). */
-  waiting(player: PlayerApi): { readonly from: PlayerApi; readonly msLeft: number } | null;
-  /** Pega o desafio esperando este jogador (ele é gasto de qualquer jeito). */
-  accept(player: PlayerApi):
-    | { ok: true; from: PlayerApi }
-    | { ok: false; reason: 'none'; from: null }
-    | { ok: false; reason: 'away'; from: PlayerApi };
-  /** Esquece o desafio esperando este jogador. `true` quando havia um. */
-  drop(player: PlayerApi): boolean;
-}
-/** Uma área da sala vista de dentro dela: o centro, o piso (`y`) e a meia largura (um quadrado de 2r+1). */
-export interface SoloArea { readonly index: number; readonly x: number; readonly y: number; readonly z: number; readonly r: number }
-/**
- * As ÁREAS que uma sala sem fila tem no mundo (`SoloRoomType.areas`): um lote por jogador no Magnata, o piso de uma
- * plataforma. É a parte da sala que o MOTOR precisa conhecer sem nomear jogo nenhum — clique de bloco ali vai para
- * `onUseBlock`, nada se coloca nem se quebra com a mão, a paleta do criativo não abre, a tela de pausa diz onde o
- * jogador está e a vitrine da home sabe agrupar quem está em áreas diferentes da mesma sala.
- */
-export interface SoloAreas {
-  /** Todas as áreas da sala, na ordem em que a sala as declarou (o índice é o `e.area` do `onUseBlock`). */
-  readonly all: SoloArea[];
-  readonly count: number;
-  /** O índice da área que contém (x, z), ou -1. Posição de bloco ou de jogador (a fração cai na célula). */
-  at(x: number, z: number): number;
-  /** A área deste índice, ou `null`. */
-  of(index: number): SoloArea | null;
-}
-export interface SoloRoomEvent { readonly room: SoloRoom; readonly server: ServerApi }
-/**
- * Uma sala SEM fila como classe: o segundo tipo de sala do SDK, ao lado do `MinigameType`. Não há fila, contagem, times
- * nem partida: o jogador entra e sai quando quer. `ctx.rooms.register('parkour', new Parkour())` — a chave é o `path`
- * (`[a-z][a-z0-9_]{1,23}`), vira o comando `/parkour` (que a própria sala responde, com os argumentos) e o `player.room`
- * de quem está nela. O motor cuida do mapa construído uma vez por mundo, da placa do lobby, do cartão do painel, do passo
- * da sala, das recusas do comando, da volta ao lobby e dos RECORDES da conta (ranking, placa, marca do dia e `/stats`).
- */
-export declare class SoloRoomType {
-  [key: string]: any;
-}
-
-/** Só dentro de `register`, só no servidor (no navegador o jogo é só conferido). O `path` não pode ser de outro minigame, de outro mod nem de um modo do jogo. */
-export interface RoomsApi {
-  /** Um jogo com fila (`MinigameType`) ou uma sala sem fila (`SoloRoomType`): os dois dividem o mesmo `path`. */
-  register(path: string, game: MinigameType | SoloRoomType): string;
-  /** A sala da partida em que o jogador está (de um jogo DESTE mod), ou `null`: o que um comando do mod (`/nota`) usa para achar a partida. */
-  of(player: PlayerApi): Room | null;
-  /**
-   * Muda os campos que são DADO de uma sala de OUTRO mod (a do jogo também): limites de jogadores, tempos, áreas, texto, regras declaradas.
-   * `name` é o path ("spleef") ou "mod:path". Vale depois que todos os mods registraram, antes de o motor montar as salas; ordem por
-   * `priority` (padrão 0, o último aplicado vence). Campo barrado (`command`, `help`, `commands`, `shop`, os registros da sala sem fila...) e gancho
-   * são recusados com o motivo; o resultado passa pelo mesmo validador do `register`. No sandbox: só patch em objeto.
-   */
-  modify(name: string, change: Partial<RoomModifiableFields> | ((draft: Partial<RoomModifiableFields>, info: { name: string; mod: string; kind: 'queue' | 'solo' }) => Partial<RoomModifiableFields> | void), options?: { priority?: number }): void;
-  /**
-   * Embrulha um gancho da sala de outro mod: `previous(e?)` roda o gancho de baixo (o da sala, ou o embrulho anterior); não chamar troca o gancho.
-   * Gancho que a sala não tinha nasce com `previous` devolvendo `undefined`. Não existe no sandbox (função).
-   */
-  wrap(name: string, hooks: { [hook: string]: (e: any, previous: (e?: any) => any) => any }, options?: { priority?: number }): void;
-  /** Tira a sala da lista de jogos (fila, painel do lobby, /ajuda) e apaga os comandos dela. O nome segue ocupado. No sandbox: liberado. */
-  disable(name: string, options?: { priority?: number }): void;
-  /** Apelido de `disable`. */
-  remove(name: string, options?: { priority?: number }): void;
-}
-
-/** O que `ctx.rooms.modify` muda numa sala (a com fila e a sem fila têm campos diferentes; o resto é barrado com o motivo). */
-export interface RoomModifiableFields {
-  name: string; description: string; icon: string; article: 'o' | 'a' | 'os' | 'as'; order: number; tickMs: number; bots: boolean; pvp: boolean;
-  /** Sala com fila. */ min: number; max: number; teams: number; teamDefs: { name: string; color: string }[]; startTeam: number; minAfter: number;
-  countdown: number; duration: number; pushFactor: number; respawnSeconds: number; botFillSeconds: number; spectate: boolean; editable: boolean;
-  creative: boolean; protectBuilt: boolean; noTrainingFloor: boolean; coop: boolean; protectBlocks: string[]; area: { dx: number; dz: number; y: number; r: number };
-  /** Sala sem fila. */ boardOrder: number; challenge: { inviteMs?: number; resendMs?: number }; panelChallenge: boolean; stats: boolean;
-  box: { dx0: number; dx1: number; y0: number; y1: number; dz0: number; dz1: number }; areas: { list: { dx: number; dz: number; y: number; r: number }[]; where?: string; hint?: string }; sign: { dx: number; dz: number; text: string; replaces?: string };
-}
-
 /** Comando de chat como classe: campos = CommandDef (help, admin, rooms, args, sub...), método run(e). */
 export declare class CommandType {}
 /** Tipo de projétil como classe: campos = ProjectileDesc, métodos onHitEntity/onHitBlock. */
@@ -3425,6 +3105,45 @@ export interface GenerationContext {
 
 // ---- Structures (docs/guia-de-mods.md 22.8; engine: as estruturas do jogo base: ) ----
 /** A STRUCTURE SET: one structure per region of `spacing` chunks, claims `separation` chunks apart, `attempts` places tried. */
+/** A structure CLASS of the placement registry: one shared grid. */
+export interface PlacementClassSpec {
+  /** Cell side (blocks): one start per cell at most. */
+  cell: number;
+  /** Blocks kept free inside the cell's border (two starts of the class: at least 2 x inset apart). */
+  inset: number;
+  /** 0..1: share of the cells that hold a point. Default 1. */
+  frequency?: number;
+  /** Points tried per cell (the drawn kind tries all before the next kind). Default 1. */
+  attempts?: number;
+  band?: 'surface' | 'any' | { depth: [number, number] } | { altitude: [number, number] };
+  /** Largest box [x, y, z] (blocks) a start may plan around its point. */
+  maxBox: [number, number, number];
+  /** Higher = decided first; a class keeps its distances only from the classes above it. */
+  precedence: number;
+  description?: string;
+}
+/** A structure KIND of the placement registry. Exactly one of `class`, `grid` or `manual`. */
+export interface PlacementKindSpec {
+  class?: FullName;
+  grid?: PlacementClassSpec;
+  manual?: boolean;
+  /** Weight in its class's draw (> 0). Default 1. */
+  weight?: number;
+  /** Biome names or '#tags', and zone keys, at the start's centre. */
+  needs?: { biomes?: string[]; zones?: string[] };
+  maxBox?: [number, number, number];
+  /** Side (chunks) of the claim the plan receives, centred on the point. Default 1. */
+  footprint?: number;
+  /** Free code: the points of a cell this kind tries (the registry still arbitrates). */
+  sites?(cell: { gx: number; gz: number; x0: number; z0: number; size: number; inset: number; rand(salt: number): number }): { x: number; z: number }[];
+  role?: string;
+  loot?: { chest?: FullName; boss?: FullName };
+  spawns?: { mob: FullName; count?: number; at?: string; inside?: boolean }[];
+  tags?: string[];
+  /** The world modifier that switches it (off = out of the draw, zero cost). */
+  modifier?: FullName;
+  description?: string;
+}
 export interface StructureSetSpec {
   /** Region side in chunks (2..128): one structure per region at most. */
   spacing: number;
@@ -3737,10 +3456,14 @@ export interface ScreensApi {
 }
 /** Aba do livro de receitas (Minecraft RecipeBookCategory). */
 /**
- * Aba criativa (o ItemGroup do Fabric): id, name, icon (item), order. Os itens a nomeiam em `group`.
- * O `name` é texto de TELA: uma string (a chave automática `<mod>:group.<id>` a traduz) ou um texto traduzível.
+ * Aba criativa (o ItemGroup do Fabric): id, name, icon (item), order, kind, hidden. Os itens a nomeiam em `group`
+ * (ou a aba os chama, com `ctx.items.groups.add`). O `name` é texto de TELA: uma string (a chave automática
+ * `<mod>:group.<id>` a traduz) ou um texto traduzível. `kind`: `'items'` (o padrão: os itens e blocos que a nomeiam),
+ * `'mobs'` (os mobs que a paleta invoca) ou `'search'` (todos os itens, em ordem de id). Numa aba `'mobs'` ou
+ * `'search'` o `icon` pode faltar (a tela desenha a pata ou a lupa). `hidden`: registrada e não mostrada.
+ * Ver `docs/sdk-creative-tabs.md`.
  */
-export declare class ItemGroupType { id: string; name: Text; icon: string; order?: number; }
+export declare class ItemGroupType { id: string; name?: Text; icon?: string; order?: number; kind?: 'items' | 'mobs' | 'search'; hidden?: boolean; }
 export declare class RecipeBookCategoryType { id: string; name: string; icon: string; order?: number; station?: 'crafting' | 'furnace' | (string & {}); }
 /** Tabela de loot como classe. */
 export declare class LootTableType {}
@@ -3958,20 +3681,6 @@ export declare class StatType {
 }
 /** O que register aceita: uma instância de StatType (ou de uma subclasse) ou um objeto com os mesmos campos. */
 export type StatTypeLike = Partial<StatType> & Record<string, any>;
-/**
- * Uma entrada do rodízio do Destaque do Dia: `mode` é a sala que vai ao topo do painel naquele dia e `text` o que o
- * cartão imprime. Nos dias virados, `field`/`from`/`to` são o UM número da tabela daquele modo que a virada troca —
- * os três juntos ou nenhum (sem eles a entrada é só o convite a experimentar o modo).
- */
-export declare class HighlightType {
-  mode: string;
-  text: string;
-  field?: string;
-  from?: number;
-  to?: number;
-}
-/** O que register aceita: uma instância de HighlightType (ou de uma subclasse) ou um objeto com os mesmos campos. */
-export type HighlightTypeLike = Partial<HighlightType> & Record<string, any>;
 /** De qual sorteio a meta sai: as do dia, a da semana, ou a de estreia (fora do sorteio, no dia em que a conta nasceu). */
 export type GoalPool = 'day' | 'week' | 'debut';
 /**
@@ -4047,7 +3756,6 @@ export interface PlayerGoal {
 export interface PlayerGoals { readonly day: PlayerGoal[]; readonly week: PlayerGoal[]; readonly debut: PlayerGoal[] }
 /** Patch de cada registro da progressão: todo campo é dado, então todo campo muda; fora fica só a identidade (o caminho e o id). `undefined` apaga o campo opcional. */
 export type StatPatch = { [K in 'scope' | 'group' | 'kind' | 'better' | 'field' | 'max' | 'dayOffsetMs' | 'weekStart']?: StatTypeLike[K] | undefined };
-export type HighlightPatch = { [K in 'mode' | 'field' | 'from' | 'to' | 'text']?: HighlightTypeLike[K] | undefined };
 export type GoalPatch = { [K in 'stat' | 'n' | 'text' | 'pool' | 'scope']?: GoalTypeLike[K] | undefined };
 export type BestiaryPatch = { [K in 'mob' | 'group' | 'tiers' | 'hint' | 'bred']?: BestiaryTypeLike[K] | undefined };
 /** `modify` e `remove` sobre um registro da progressão, o do jogo base inclusive (`mineclaude:quebrar40`), aplicados depois que todo mod registrou. `remove` deixa o id como buraco (a ordem do resto não anda) e o que as contas já guardaram continua guardado. */
@@ -4059,16 +3767,12 @@ export interface ProgressRegistryEdit<Patch, Like> {
 export interface ProgressApi {
   /** Muda ou tira uma estatística de qualquer mod. Uma estatística que ainda é lida por uma meta não sai (tire a meta antes). As metas são conferidas de novo depois. */
   stats: ProgressRegistryEdit<StatPatch, StatTypeLike>;
-  /** Muda ou tira uma entrada do rodízio do Destaque do Dia. O rodízio precisa seguir com ao menos uma virada. */
-  highlights: ProgressRegistryEdit<HighlightPatch, HighlightTypeLike>;
   /** Muda ou tira uma meta/conquista de qualquer mod. */
   goals: ProgressRegistryEdit<GoalPatch, GoalTypeLike>;
   /** Muda ou tira a página do bestiário de um mob. Páginas do mesmo grupo dividem os cortes: mudar `tiers` de um grupo é mudar de todas as páginas dele. */
   bestiaries: ProgressRegistryEdit<BestiaryPatch, BestiaryTypeLike>;
   /** Registra uma estatística (os dois lados, na mesma ordem). Devolve o nome completo. */
   stat(path: string, stat: StatTypeLike): string;
-  /** Registra uma entrada do rodízio do Destaque do Dia. A ORDEM É O RODÍZIO: entrada nova vai sempre no FIM. Devolve o nome completo. */
-  highlight(path: string, entry: HighlightTypeLike): string;
   /** Registra uma meta/conquista sobre uma estatística JÁ registrada. Devolve o nome completo. */
   goal(path: string, goal: GoalTypeLike): string;
   /** Registra a página de bestiário de um mob (um mob só está no bestiário se tiver página). Devolve o nome completo. */
@@ -4653,7 +4357,7 @@ export type BlockModifiableField = 'name' | 'tiles' | 'icon' | 'group' | 'solid'
 export type BlockPatch = { [K in BlockModifiableField]?: BlockProps[K] | undefined };
 export type ItemHookName = 'onUse' | 'onEaten' | 'onDamage' | 'onTooltip';
 /** Os campos de um item que outro mod pode mudar. Ficam de fora `components`, `inventory`, `texture` e `textureSize`. */
-export type ItemModifiableField = 'name' | 'icon' | 'group' | 'stack' | 'maxDur' | 'damage' | 'tool' | 'food' | 'foodRemainder' | 'useRemainder' | 'alwaysEdible' | 'foodEffects' | 'armor' | 'weapon' | 'color' | 'tierKey' | 'guards' | 'ranged' | 'use' | 'places' | 'lore' | 'rarity' | 'attributes' | 'interactive' | ItemHookName;
+export type ItemModifiableField = 'name' | 'icon' | 'group' | 'stack' | 'maxDur' | 'damage' | 'tool' | 'food' | 'foodRemainder' | 'useRemainder' | 'alwaysEdible' | 'foodEffects' | 'armor' | 'weapon' | 'color' | 'tierKey' | 'guards' | 'ranged' | 'use' | 'places' | 'lore' | 'rarity' | 'attributes' | 'interactive' | 'canMine' | ItemHookName;
 export type ItemPatch = { [K in ItemModifiableField]?: ItemProps[K] | undefined };
 export type MobHookName = 'ai' | 'onHit' | 'onHurt' | 'onDeath' | 'onInteract' | 'travel' | 'control' | 'offscreen';
 /**
@@ -4680,7 +4384,7 @@ export type RecipePatch = { [K in 'out' | 'n' | 'in' | 'pattern' | 'legend' | 's
 
 /** Um efeito é dado puro mais os ganchos: tudo o que o dono declarou é modificável. Fora: a identidade (a rede manda o id). */
 export type EffectHookName = 'onApply' | 'onTick' | 'onRemove';
-export type EffectModifiableField = 'name' | 'color' | 'icon' | 'beneficial' | 'every' | 'attributes' | EffectHookName;
+export type EffectModifiableField = 'name' | 'color' | 'icon' | 'beneficial' | 'camera' | 'every' | 'attributes' | EffectHookName;
 export type EffectPatch = { [K in EffectModifiableField]?: EffectDesc[K] | undefined };
 /** Fora: `maxLevel` (é o teto do componente de item `<mod>:<path>`, contra o qual toda pilha salva foi validada). */
 export type EnchantmentHookName = 'onAttack' | 'onHurt';
@@ -4690,7 +4394,7 @@ export type EnchantmentPatch = { [K in EnchantmentModifiableField]?: Enchantment
 export type PotionModifiableField = 'name' | 'color' | 'effects' | 'lore' | 'rarity';
 export type PotionPatch = { [K in PotionModifiableField]?: PotionDesc[K] | undefined };
 /** Uma partícula é aparência e movimento: tudo modificável. Fora: a identidade (a mensagem `ptc` leva o id), o `role` (a pergunta do motor, tomada uma vez) e o `fromBlock` (é a FORMA da rajada, que quem chama já escreveu). */
-export type ParticleModifiableField = 'colors' | 'sprites' | 'size' | 'life' | 'gravity' | 'speed' | 'spread' | 'rise' | 'shrink' | 'drag' | 'collide' | 'bounce' | 'burst' | 'blend' | 'onTick';
+export type ParticleModifiableField = 'colors' | 'sprites' | 'size' | 'life' | 'gravity' | 'speed' | 'spread' | 'rise' | 'shrink' | 'drag' | 'collide' | 'bounce' | 'burst' | 'blend' | 'onTick' | 'light';
 export type ParticlePatch = { [K in ParticleModifiableField]?: ParticleDesc[K] | undefined };
 /** Som de `synth`: as `layers`. Som de arquivo: `category` e `loop`. Fora: o arquivo (fica na pasta de quem é dono) e o `sha256`. */
 export type SoundModifiableField = 'layers' | 'category' | 'loop';
@@ -4717,7 +4421,7 @@ export type DamageTypePatch = { [K in DamageTypeModifiableField]?: DamageTypeDes
 export type DimensionModifiableField = 'name' | 'spawn' | 'sky' | 'light' | 'voidBelow' | 'naturalSpawns' | 'border';
 export type DimensionPatch = { [K in DimensionModifiableField]?: DimensionDefinition[K] | undefined };
 /** Fora: `id` (todo item da aba a nomeia por ele; para mover um item, use `ctx.items.modify(item, { group })`). */
-export type ItemGroupPatch = { name?: Text; icon?: FullName; order?: number };
+export type ItemGroupPatch = { name?: Text; icon?: FullName; order?: number; hidden?: boolean };
 /** Uma capa é aparência e como destrava: tudo modificável. O índice que a conta guarda não se move. */
 export type CapePatch = { name?: string; wins?: number; feat?: string; pattern?: string; colors?: string[]; paint?: CapeType['paint'] };
 export type FeatPatch = { text?: string; test?: FeatType['test'] };
@@ -4746,6 +4450,12 @@ export interface BlocksApi extends RegistryListApi<BlockDefinition> {
   wrap<K extends BlockHookName>(target: FullName | `#${string}`, hook: K, wrapper: HookWrapper<BlockProps, K>, opts?: ModifyOptions): void;
   stateId(name: FullName, properties?: Record<string, StateValue>): number;
   stateAt(x: number, y: number, z: number): BlockState | null;
+  /**
+   * O NOME ANTIGO deste bloco (`ctx.blocks.renamedFrom('power:cabo', 'cabo')`): um mundo salvo antes da renomeação
+   * ainda o guarda, e o nome antigo continua achando este bloco, com estado e dado de bloco. O mundo é regravado com o
+   * nome de hoje. Nenhum id se move. Declare DEPOIS do `register` do bloco. Ver `docs/sdk-renames.md`.
+   */
+  renamedFrom(oldName: FullName, path: string): FullName;
   /** `path` `[a-z0-9_]+` sem `:`; o nome completo é `<id>:<path>`. Cria também o item que coloca o bloco. Devolve o objeto do bloco (`registryName` é o nome completo); `String(bloco)` também dá o nome completo, e o objeto vale onde uma receita pede nome (`in: [[pedra, 1]]`). */
   register(path: string, props: BlockProps | BlockType): BlockDefinition;
   /** Só no navegador (no servidor lança): dados do bloco em x, y, z que o servidor mandou (`data.client` + padrões), cópia; `null` se o bloco não declara `data.client` ou não está carregado. */
@@ -4754,16 +4464,29 @@ export interface BlocksApi extends RegistryListApi<BlockDefinition> {
 export type ImmutableProperties<T> = T extends (...args: any[]) => any ? T : T extends object ? { readonly [K in keyof T]: ImmutableProperties<T[K]> } : T;
 export type BlockDefinition = ImmutableProperties<Omit<BlockProps, 'tiles' | 'shape'> & { tiles: { top: string; side: string; bottom: string; front?: string }; solid: boolean; hardness: number; light: number; shape?: Exclude<BlockProps['shape'], 'cube'>; id: number; key: string; registryName: FullName; dynamicRegistration: true }>;
 export interface ItemsApi extends RegistryListApi<ItemProps> {
-  /** Registra uma aba criativa (o ItemGroup do Fabric) e devolve o id completo. Ordem por `order` (o jogo usa 10, 20, 30). Registre antes de nomeá-la num item. */
-  group(def: ItemGroupType | { id: string; name: Text; icon: FullName; order?: number }): string;
-  /** As abas registradas: `modify` muda a de qualquer mod ou do jogo base (rótulo, ícone, lugar na fileira). Para pôr um item NA aba de outro mod, ou tirá-lo, mude o item: `ctx.items.modify(item, { group })`. */
-  groups: { modify(target: FullName, change: ItemGroupPatch | ((group: { id: string; name: Text; icon: FullName; order?: number }, info: ModifyInfo) => any), opts?: ModifyOptions): void };
+  /** Registra uma aba criativa (o ItemGroup do Fabric) e devolve o id completo. Ordem por `order` (o jogo usa 10..90). Registre antes de nomeá-la num item. Ver `docs/sdk-creative-tabs.md`. */
+  group(def: ItemGroupType | { id: string; name?: Text; icon?: FullName; order?: number; kind?: 'items' | 'mobs' | 'search'; hidden?: boolean }): string;
+  /**
+   * As abas registradas. `modify` muda a de qualquer mod ou do jogo base (rótulo, ícone, lugar na fileira, `hidden`).
+   * `add` / `addMobs` declaram o conteúdo PELO LADO DA ABA: o mod escolhe a aba de blocos, itens e mobs sem tocar no
+   * arquivo que os registra (nem no de outro mod). Mesmo estágio de modificação de `ctx.blocks.modify` /
+   * `ctx.items.modify` / `ctx.mobs.modify`: uma aba por item, e quem escreve por último (maior `priority`) vence.
+   */
+  groups: {
+    modify(target: FullName, change: ItemGroupPatch | ((group: { id: string; name: Text; icon: FullName; order?: number; kind: 'items' | 'mobs' | 'search'; hidden: boolean }, info: ModifyInfo) => any), opts?: ModifyOptions): void;
+    /** Põe blocos e itens (nomes completos, ou uma `#tag`) na aba `tab` (`mod:id`, ou um id curto deste mod). `order`: o lugar deles dentro da aba. */
+    add(tab: string, targets: FullName | `#${string}` | readonly (FullName | `#${string}`)[], opts?: { order?: number; priority?: number }): void;
+    /** O mesmo para MOBS, numa aba de `kind: 'mobs'`. */
+    addMobs(tab: string, targets: FullName | `#${string}` | readonly (FullName | `#${string}`)[], opts?: { priority?: number }): void;
+  };
   /** Registra um DESENHO de ícone (16 linhas de letras da paleta): um desenho serve muitos itens e toma a cor de cada um, e é por isso que não é textura. Devolve o nome completo. Registre antes de nomeá-lo no `icon` de um item. */
   icon(path: string, icon: IconType | { rows: string[] }): string;
   /** As cores dos ícones DESTE mod (uma por mod): `(item) => { letra: '#rrggbb' }`. Ícone sem paleta própria é pintado com a do jogo. */
   iconPalette(fn: (item: ItemProps) => IconPalette): void;
   /** Devolve o nome completo (`<id>:<path>`). */
   register(path: string, props: ItemProps | ItemType): FullName;
+  /** O NOME ANTIGO deste item, que inventários e baús salvos ainda guardam. Ver `docs/sdk-renames.md`. */
+  renamedFrom(oldName: FullName, path: string): FullName;
   /** Muda um item de qualquer mod ou do jogo base (nome completo ou `#tag`). O item de um bloco segue o bloco: use `ctx.blocks.modify`. */
   modify(target: FullName | `#${string}`, change: ItemPatch | ((item: ItemProps, info: ModifyInfo) => ItemProps | void), opts?: ModifyOptions): void;
   /** Envolve um gancho do item: `wrapper(original, e)`. */
@@ -4772,6 +4495,10 @@ export interface ItemsApi extends RegistryListApi<ItemProps> {
 /** Mob de mod (etapa 11). Limites conferidos no servidor e no navegador; detalhes no guia (docs/guia-de-mods.md). */
 export interface MobDesc {
   name: Text;
+  /** A luz que o mob CARREGA (a lanterna do Farolim): segue o corpo, `offset` no quadro dele. Veja `LightSource` e docs/dynamic-lights.md. */
+  light?: LightSource;
+  /** A aba criativa (de `kind: 'mobs'`) de onde a paleta invoca este mob: `id` do próprio mod, `mod:id`, ou `false` (nunca na paleta). Sem o campo, a PRIMEIRA aba de mobs. Ver `docs/sdk-creative-tabs.md`. */
+  group?: string | false;
   halfW: number; // 0.2..1.5
   height: number; // 0.3..3
   /**
@@ -4848,6 +4575,8 @@ export interface MobDesc {
   offscreenBudget?: number;
   /** Quanto do empurrão de um golpe o mob leva (0..1; padrão 1). É o base do atributo `mineclaude:knockback_resistance` (0,15 levado = 0,85 de resistência). */
   knockbackTaken?: number;
+  /** APOSENTA este mob: o nome (`'meumod:novo'`, ou `'novo'` para um do próprio mod) do mob que tomou o lugar dele. A chave continua registrada na mesma vaga (os saves guardam o id do tipo), mas rebanho salvo, `/invocar`, `spawnMob` e ovo põem o mob nomeado no mundo, e as mortes guardadas sob a chave antiga contam no bestiário do novo. Um aposentado não tem `role` e fica sempre fora da paleta do criativo (a aba que um mod der a ele vai para o novo). O alvo precisa estar registrado quando o registro fecha. */
+  replacedBy?: string;
   /** Os atributos padrão do tipo (o FabricDefaultAttributeRegistry): `{ "mineclaude:max_health": 40, "mineclaude:scale": 1.5 }`. Até 24. `hp`, `speed`, `damage`, `gravity` e `knockbackTaken` já são o base do atributo deles sem aparecer aqui; escrito aqui, este valor ganha. Ver docs/sdk-attributes.md. */
   attributes?: Record<string, number>;
   /** O que o jogador ouve quando o clique direito neste mob não faz nada (nem comida, nem domar, nem montar): 1 a 200 caracteres. Sem ele, o motor diz "Nada aconteceu.". */
@@ -4860,7 +4589,7 @@ export type MobInteractResult = 'success' | 'pass' | (string & {}) | { refuse: T
 export interface MobInteractEvent { readonly mob: MobInfo; readonly player: PlayerApi | null; readonly item: FullName | null; /** Tira `n` (padrão 1) do que o jogador segura (a comida dada ao mob); false se não há tanto. */ consume(n?: number): boolean; /** O sorteio do jogo (0..1), o mesmo que o motor usa (a chance de domar). */ random(): number; world: WorldApi; server: ServerApi }
 export interface MobOffscreenEvent { readonly mob: MobInfo; readonly now: number; player(id: number): PlayerApi | null; /** O jogador online (não bot) com esse nome, ou null. */ playerByName(name: string): PlayerApi | null; /** O jogador online (não bot) dessa conta, ou null. */ playerByUuid(uuid: string): PlayerApi | null; /** O relógio de ticks do jogo. */ readonly tick: number; /** Se o bloco ali é sólido. */ solidAt(x: number, y: number, z: number): boolean; /** Outro mob (como e.mob), ou null. */ mobById(id: number): MobInfo | null; world: WorldApi; server: ServerApi }
 export interface MobAiAttack { /** Um jogador, ou `{ mob: id }` para morder um mob (alcance até a borda dele, dano pelo golpe do jogo). */ target: PlayerApi | { mob: number }; reach?: number; every?: number; knock?: number; speed?: number; /** 'direct' (padrão: para a 0,9 e vira o rosto), 'steer' (contorna todo tick, como o javali), 'straight' (reto, sem caminho) ou 'none' (o motor não conduz: vale o `walk` da própria decisão, ou fica parado). */ nav?: 'direct' | 'steer' | 'straight' | 'none'; /** Até quanto acima ou abaixo o alvo pode estar para o golpe valer (0.1..64; padrão 1.6). */ maxDy?: number; /** `false`: golpe que escudo levantado não segura (padrão: o escudo de frente segura). */ shield?: boolean; /** Com nav 'straight': sobe a parede em que encosta (a aranha). */ climb?: boolean; /** 'hit' (o golpe do zumbi, padrão) ou 'bite' (a mordida do cachorro). */ style?: 'hit' | 'bite'; /** Com alvo mob: id do jogador (online) que leva os drops do mob mordido. */ creditTo?: number; /** Para a esta distância do alvo (0..4; padrão 0.9). */ stop?: number }
-export interface MobAiEvent { readonly mob: MobInfo; /** Quem está montado no mob, ou null. */ readonly rider: PlayerApi | null; /** O que o cavaleiro aperta (entrada velha de mais de 1 s vale zero), ou null sem cavaleiro. */ readonly input: { readonly forward: number; readonly strafe: number; readonly jump: boolean; readonly yaw: number } | null; /** O sorteio do jogo (0..1), o mesmo que o motor usa. */ random(): number; /** O passo do tick (s). */ readonly dt: number; /** O jogador vivo mais perto, em qualquer sala, a até `maxDist` (3D) e `maxDy` de altura (a escolha do jogo); com `holding`, só quem está no mundo segurando esse item. */ nearestPlayer(maxDist: number, maxDy?: number, opts?: { holding?: FullName }): PlayerApi | null; /** Há linha livre dos olhos do mob até o peito do jogador? (vidro e folhas não escondem) */ canSee(player: PlayerApi): boolean; /** A luz do dia agora (0 noite .. 1 meio-dia). */ daylight(): number; /** Nada sobre a cabeça do mob até o topo do mundo? */ underSky(): boolean; /** A altura da superfície do mundo (como gerada) na coluna do mob. */ surfaceY(): number; /** Os outros mobs vivos a até `radius` blocos (3D; 0..64), na ordem do mundo (no máximo 32 para um mod). */ mobsNear(radius: number): MobInfo[]; /** O corpo do mob, deslocado (dx, dz) blocos de onde está, fica fora de blocos sólidos? (para contornar um pilar sem caminho; até 8 blocos) */ fits(dx: number, dz: number): boolean; /** Atira uma flecha dos olhos do mob no peito do jogador (a mira do esqueleto: velocidade fixa, erro que cresce com a distância); false se nenhuma flecha dessa velocidade chega lá. */ shoot(player: PlayerApi, opts?: { projectile: FullName; speed?: number; damage?: number; error?: number }): boolean; /** Os itens no chão a até `radius` blocos (3D; 0..16), o mais perto primeiro, no máximo 16; `e.mob.pickUp(id)` pega um. */ itemsNear(radius: number): { readonly id: number; readonly item: FullName | null; readonly count: number; readonly pos: Pos }[]; readonly nearbyPlayers: readonly PlayerApi[]; /** Relógio do tick (ms), o mesmo para todos os mobs no tick. */ readonly now: number; /** O jogador online com esse id (bots também), a qualquer distância, ou null. */ player(id: number): PlayerApi | null; /** O jogador online (não bot) com esse nome, ou null. */ playerByName(name: string): PlayerApi | null; /** O jogador online (não bot) dessa conta, ou null. */ playerByUuid(uuid: string): PlayerApi | null; /** O relógio de ticks do jogo. */ readonly tick: number; /** Se o bloco ali é sólido. */ solidAt(x: number, y: number, z: number): boolean; /** Outro mob (como e.mob), ou null. */ mobById(id: number): MobInfo | null; world: WorldApi; server: ServerApi }
+export interface MobAiEvent { readonly mob: MobInfo; /** Quem está montado no mob, ou null. */ readonly rider: PlayerApi | null; /** O que o cavaleiro aperta (entrada velha de mais de 1 s vale zero), ou null sem cavaleiro. */ readonly input: { readonly forward: number; readonly strafe: number; readonly jump: boolean; readonly yaw: number } | null; /** O sorteio do jogo (0..1), o mesmo que o motor usa. */ random(): number; /** O passo do tick (s). */ readonly dt: number; /** O jogador vivo mais perto, em qualquer sala, a até `maxDist` (3D) e `maxDy` de altura (a escolha do jogo); com `holding`, só quem está no mundo segurando esse item. */ nearestPlayer(maxDist: number, maxDy?: number, opts?: { holding?: FullName }): PlayerApi | null; /** Há linha livre dos olhos do mob até o peito do jogador? (vidro e folhas não escondem) */ canSee(player: PlayerApi): boolean; /** A luz do dia agora (0 noite .. 1 meio-dia). */ daylight(): number; /** Nada sobre a cabeça do mob até o topo do mundo? */ underSky(): boolean; /** A altura da superfície do mundo (como gerada) na coluna do mob. */ surfaceY(): number; /** Os outros mobs vivos a até `radius` blocos (3D; 0..64), na ordem do mundo (no máximo 32 para um mod). */ mobsNear(radius: number): MobInfo[]; /** O corpo do mob, deslocado (dx, dz) blocos de onde está, fica fora de blocos sólidos? (para contornar um pilar sem caminho; até 8 blocos) */ fits(dx: number, dz: number): boolean; /** Atira uma flecha dos olhos do mob no peito do jogador (a mira do esqueleto: velocidade fixa, erro que cresce com a distância); false se nenhuma flecha dessa velocidade chega lá. */ shoot(player: PlayerApi, opts?: { projectile: FullName; speed?: number; damage?: number; error?: number }): boolean; /** Os itens no chão a até `radius` blocos (3D; 0..16), o mais perto primeiro, no máximo 16; `e.mob.pickUp(id)` pega um. */ itemsNear(radius: number): { readonly id: number; readonly item: FullName | null; readonly count: number; readonly pos: Pos }[]; readonly nearbyPlayers: readonly PlayerApi[]; /** Relógio de JOGO do tick (ms, o de `e.server.gameTime()`; docs/game-clock.md), o mesmo para todos os mobs no tick. */ readonly now: number; /** O jogador online com esse id (bots também), a qualquer distância, ou null. */ player(id: number): PlayerApi | null; /** O jogador online (não bot) com esse nome, ou null. */ playerByName(name: string): PlayerApi | null; /** O jogador online (não bot) dessa conta, ou null. */ playerByUuid(uuid: string): PlayerApi | null; /** O relógio de ticks do jogo. */ readonly tick: number; /** Se o bloco ali é sólido. */ solidAt(x: number, y: number, z: number): boolean; /** Whether the cell there holds water (a water block, or a block standing in water: seagrass, a coral). */ waterAt(x: number, y: number, z: number): boolean; /** Outro mob (como e.mob), ou null. */ mobById(id: number): MobInfo | null; world: WorldApi; server: ServerApi }
 /** `attack`: um jogador de `e.nearbyPlayers` (persegue e bate se o mob tem dano); `moveTo`: anda até lá; `look`: olha para o ponto. */
 export interface MobAiDecision {
   moveTo?: Pos; /** Com moveTo: para a esta distância (0.1..16; padrão 0.5). */ moveStop?: number; /** Com moveTo: × velocidade (0.1..4; padrão 1). */ moveSpeed?: number;
@@ -4881,7 +4610,7 @@ export interface MobMountEvent { readonly mob: MobInfo; readonly player: PlayerA
 /** O mob nos ganchos `onHit`/`onDeath` (cópia; mudar não altera o mob). */
 export interface MobControlEvent { readonly mob: MobInfo; readonly rider: unknown; readonly input: { forward: number; strafe: number; jump: boolean; yaw: number }; readonly velocity: { x: number; y: number; z: number }; yaw: number; readonly onGround: boolean; readonly dt: number; world: WorldApi; server: ServerApi }
 export interface MobTravelEvent { readonly mob: MobInfo; readonly velocity: { x: number; y: number; z: number }; readonly onGround: boolean; readonly dt: number; world: WorldApi; server: ServerApi }
-export interface MobInfo { readonly name: FullName; readonly id: number; readonly hp: number; /** Vida ao vivo, maxima e se morreu. */ readonly health: number; readonly maxHealth: number; readonly dead: boolean; /** Dano pelas regras do mob (sem direcao), cura, velocidade e impulso. */ damage(n: number): void; heal(n: number): void; readonly velocity: Pos; setVelocity(v: Pos): void; push(x: number, y: number, z: number): void; readonly pos: Pos; /** Só servidor: objeto do mod guardado por mob (some com o mob; acima de 2048 caracteres de JSON é esvaziado). */ readonly data: Record<string, unknown>; /** Só servidor: põe o mob ali na hora (célula livre sobre chão), parado; devolve se foi. */ teleport(x: number, y: number, z: number): boolean; /** Criação, guardada pelo jogo: é filhote; está "pronto"; ms até poder cruzar de novo. */ readonly baby: boolean; readonly inLove: boolean; readonly restMs: number; /** Só servidor: por que esse jogador não pode deixá-lo "pronto" agora (os tetos de rebanho do servidor), ou null. */ canLove(player: PlayerApi): string | null; /** Só servidor: fica "pronto" por `ms` (0..3600000), alimentado por esse jogador (vira dele se era selvagem; corações para quem está perto). */ love(player: PlayerApi, ms: number): void; /** Só servidor: um filhote com `other` (os dois prontos), se os tetos do servidor deixam; devolve se nasceu. */ breedWith(other: MobInfo, opts?: { growMs?: number; cooldownMs?: number }): boolean; /** O mundo o fez à prova de sol (mob de partida; nascido onde o dia não é trégua). */ readonly sunProof: boolean; /** Só servidor: tira `amount` de vida sem golpe (sem empurrão, susto nem drops): a queimadura do sol; em zero, some em chamas. */ burn(amount: number): void; /** Só servidor: o mob vira desse jogador (domar), se os tetos de rebanho do servidor deixam; devolve se virou. */ tameBy(player: PlayerApi): boolean; /** Montaria: quem está em cima (o id de sessão dele), ou null. */ readonly rider: number | null; /** Montaria: tem a sela posta (o motor guarda a marca; QUANDO ela entra é regra do tipo). */ readonly saddled: boolean; /** Só servidor (montaria): põe ou tira a sela; devolve como ficou. */ setSaddle(on: boolean): boolean; /** Só servidor (montaria): o jogador sobe em cima pelo mecanismo do motor. null = montou (ou morreu da queda no caminho); senão um MOTIVO do motor ('no_room', 'gone'), não uma frase. */ mountBy(player: PlayerApi): string | null; /** Só servidor (montaria): põe o cavaleiro no chão ao lado; false se não havia ninguém. */ dismount(): boolean; /** Só servidor (montaria): empina por `ms` (0..10000; o navegador desenha). */ rear(ms: number): void;/** O grupo em que nasceu (os nascidos juntos têm o mesmo número), ou null. */ readonly group: number | null; /** A caixa em que o mundo prende o mob (o chefe na sala dele, o mob de partida na arena), ou null: x0 <= x < x1, y0 <= y < y1, z0 <= z < z1. */ readonly bounds: { readonly x0: number; readonly y0: number; readonly z0: number; readonly x1: number; readonly y1: number; readonly z1: number } | null; /** Levou um golpe e ainda está com medo (o jogo guarda o susto: 4 s, só para quem não é hostil nem neutro). */ readonly fleeing: boolean; /** O alvo fixo que o mundo deu ao mob, ou null. */ readonly goal: { readonly x: number; readonly y: number; readonly z: number; readonly near: number | null } | null; 
+export interface MobInfo { readonly name: FullName; readonly id: number; readonly hp: number; /** Vida ao vivo, maxima e se morreu. */ readonly health: number; readonly maxHealth: number; readonly dead: boolean; /** Dano pelas regras do mob (sem direcao), cura, velocidade e impulso. */ damage(n: number): void; heal(n: number): void; readonly velocity: Pos; setVelocity(v: Pos): void; push(x: number, y: number, z: number): void; readonly pos: Pos; /** Só servidor: objeto do mod guardado por mob (some com o mob; acima de 2048 caracteres de JSON é esvaziado). */ readonly data: Record<string, unknown>; /** Só servidor: põe o mob ali na hora (célula livre sobre chão), parado; devolve se foi. */ teleport(x: number, y: number, z: number): boolean; /** Criação, guardada pelo jogo: é filhote; está "pronto"; ms até poder cruzar de novo. */ readonly baby: boolean; readonly inLove: boolean; readonly restMs: number; /** Só servidor: por que esse jogador não pode deixá-lo "pronto" agora (os tetos de rebanho do servidor), ou null. */ canLove(player: PlayerApi): string | null; /** Só servidor: fica "pronto" por `ms` (0..3600000), alimentado por esse jogador (vira dele se era selvagem; corações para quem está perto). */ love(player: PlayerApi, ms: number): void; /** Só servidor: um filhote com `other` (os dois prontos), se os tetos do servidor deixam; devolve se nasceu. */ breedWith(other: MobInfo, opts?: { growMs?: number; cooldownMs?: number }): boolean; /** O mundo o fez à prova de sol (mob de partida; nascido onde o dia não é trégua). */ readonly sunProof: boolean; /** Só servidor: tira `amount` de vida sem golpe (sem empurrão, susto nem drops): a queimadura do sol; em zero, some em chamas. */ burn(amount: number): void; /** Só servidor: o mob vira desse jogador (domar), se os tetos de rebanho do servidor deixam; devolve se virou. */ tameBy(player: PlayerApi): boolean; /** Montaria: quem está em cima (o id de sessão dele), ou null. */ readonly rider: number | null; /** Montaria: tem a sela posta (o motor guarda a marca; QUANDO ela entra é regra do tipo). */ readonly saddled: boolean; /** Só servidor (montaria): põe ou tira a sela; devolve como ficou. */ setSaddle(on: boolean): boolean; /** Só servidor (montaria): o jogador sobe em cima pelo mecanismo do motor. null = montou (ou morreu da queda no caminho); senão um MOTIVO do motor ('no_room', 'gone'), não uma frase. */ mountBy(player: PlayerApi): string | null; /** Só servidor (montaria): põe o cavaleiro no chão ao lado; false se não havia ninguém. */ dismount(): boolean; /** Só servidor (montaria): empina por `ms` (0..10000; o navegador desenha). */ rear(ms: number): void;/** Para onde ele aponta, em radianos (o motor sorteia um rumo quando o mob nasce e o vira para onde ele anda). */ readonly yaw: number; /** Só servidor: vira o mob para esse rumo (radianos). Um VEÍCULO parado não anda, então é assim que a nave posta fica com o rumo que você quer. */ setYaw(yaw: number): void; /** Só servidor (montaria): a queda recomeça daqui — uma aeronave com motor ligado não está caindo, por alto que esteja. Sem isto o motor cobra a altura inteira do mob E do piloto quando ele pousa; o dano de um pouso ruim é do veículo (a velocidade do impacto). */ resetFall(): void;/** O grupo em que nasceu (os nascidos juntos têm o mesmo número), ou null. */ readonly group: number | null; /** A caixa em que o mundo prende o mob (o chefe na sala dele, o mob de partida na arena), ou null: x0 <= x < x1, y0 <= y < y1, z0 <= z < z1. */ readonly bounds: { readonly x0: number; readonly y0: number; readonly z0: number; readonly x1: number; readonly y1: number; readonly z1: number } | null; /** Levou um golpe e ainda está com medo (o jogo guarda o susto: 4 s, só para quem não é hostil nem neutro). */ readonly fleeing: boolean; /** O alvo fixo que o mundo deu ao mob, ou null. */ readonly goal: { readonly x: number; readonly y: number; readonly z: number; readonly near: number | null } | null; 
   /** Domado, dono (nome), sentado, e se o tipo segue o caminho de domar (o cachorro do jogo ou mob de mod com `tame`). */ readonly tame: boolean; readonly owner: string | null; /** A conta do dono (permanente), ou null (mundo antigo, até o dono aparecer). */ readonly ownerUuid: string | null; readonly sit: boolean; readonly tameable: boolean;
   /** Só servidor: por que esse jogador não pode domá-lo agora (os tetos do servidor: o rebanho, os animais dele, os bichos deste tipo na conta — `plural` é como a última fala os chama), ou null. */ tameRefusal(player: PlayerApi, plural?: string): string | null;
   /** Só servidor: esse jogador é o dono? Pela conta quando o mob a sabe, pelo nome nos mundos antigos (e então aprende a conta, e acompanha quem troca de nome). */ ownerIs(player: PlayerApi): boolean;
@@ -4916,7 +4645,10 @@ export interface EffectDesc {
   name: Text;
   color?: string;
   icon?: string;
+  /** `false`: efeito ruim (a ficha vai para a direita do HUD, linha vermelha). Sem o campo ou `true`: bom ou neutro (à esquerda, linha verde). */
   beneficial?: boolean;
+  /** Como o efeito mexe a VISÃO do jogador enquanto dura (só a câmera, nunca a mira real): `shiver` treme (frio), `sway` balança (tontura), `pulse` lateja (dor de cabeça), `drift` desvia devagar. `strength` 0..1 (padrão 1), `perLevel` 0..1 a mais por nível (padrão 0.25). */
+  camera?: { kind: 'shiver' | 'sway' | 'pulse' | 'drift'; strength?: number; perLevel?: number };
   /** Intervalo do onTick em segundos (0.25..60; padrão 1). */
   every?: number;
   /** Modificadores de atributo enquanto o efeito dura (o `amount` vale uma vez por nível): `[{ attribute, amount, operation }]`, ou os multiplicadores antigos por nível `{ speed, attack, defense }` (0.2..3). */
@@ -5138,6 +4870,8 @@ export interface ProjectileDesc {
   name: string; gravity?: number; life?: number; damage?: number; size?: number; color?: string; glow?: boolean;
   /** O que o navegador desenha: `'cube'` (padrão, um cubo girando de `color`/`size`) ou `'arrow'` (uma flecha com ponta, alinhada ao voo). */
   shape?: 'cube' | 'arrow';
+  /** A luz que ele leva no voo (uma bola de fogo): um cone, se houver, aponta ao longo do voo. Veja `LightSource`. */
+  light?: LightSource;
   onHitEntity?(e: { readonly projectile: { id: number; kind: string; pos: Pos; velocity: Pos }; readonly owner: PlayerApi | null; readonly target: { player?: PlayerApi; mob?: MobInfo }; damage: number; cancel(): void; world: WorldApi; server: ServerApi }): void;
   onHitBlock?(e: { readonly projectile: { id: number; kind: string; pos: Pos; velocity: Pos }; readonly owner: PlayerApi | null; readonly pos: Pos; readonly block: string | null; world: WorldApi; server: ServerApi }): void;
 }
@@ -5182,6 +4916,8 @@ export interface ParticleDesc {
   role?: ParticleRole | null;
   /** O movimento próprio dela, depois do passo do motor. `remove()` mata a partícula. */
   onTick?(p: LiveParticle, e: { readonly dt: number; solidAt(x: number, y: number, z: number): boolean; remove(): void }): void;
+  /** Cada rajada dela é um CLARÃO: uma luz que se apaga em `fade` segundos (a explosão do jogo base). Sem cone. Veja `LightSource`. */
+  light?: LightSource;
 }
 /** Preso a um bloco (toda célula dele à vista emite) OU a um mob (todo mob daquele tipo): exatamente um dos dois. */
 export interface ParticleEmitterDesc {
@@ -5352,10 +5088,10 @@ export interface LootApi {
   /** Muda a tabela de qualquer mod ou do jogo base sem substituí-la (o `LootTableEvents.MODIFY` do Fabric): a função recebe uma cópia (`{ pools }`), altera e devolve (ou só altera). Tabela de arquivo é modificada depois de os arquivos serem lidos, só no servidor. */
   modify(table: FullName, change: ((table: LootTable, info: ModifyInfo) => LootTable | void) | { pools: LootTable['pools'] }, opts?: ModifyOptions): void;
 }
-/** A situação do ponto que o jogo tenta nascer: `night` (céu aberto à noite), `day` (céu aberto de dia), `underground` (caverna sob o jogador), `dungeon` (dentro de uma sala de masmorra: um mob, só hostil). */
-export type SpawnSituation = 'night' | 'day' | 'underground' | 'dungeon';
+/** A situação do ponto que o jogo tenta nascer: `night` (céu aberto à noite), `day` (céu aberto de dia), `underground` (caverna sob o jogador), `dungeon` (dentro de uma sala de masmorra: um mob, só hostil), `water` (a cell in the water of a sea column near the player, day or night, any kind of mob: docs/sdk-swimming.md). */
+export type SpawnSituation = 'night' | 'day' | 'underground' | 'dungeon' | 'water';
 /** O que `test(e)` e as condições nomeadas recebem. */
-export interface SpawnSpot { x: number; y: number; z: number; zone: string | null; biome: string | null; day: boolean; daylight: number; ground: string; underground: boolean; player: PlayerApi }
+export interface SpawnSpot { x: number; y: number; z: number; zone: string | null; biome: string | null; day: boolean; daylight: number; ground: string; underground: boolean; player: PlayerApi; /** At a `water` spot: the column's surface height (`top`), its floor's top face (`floor`), `depth` (top - floor) and how far the spot is under the surface (`under`). */ water?: { readonly top: number; readonly floor: number; readonly depth: number; readonly under: number } }
 /**
  * Uma regra de nascimento (Fabric: SpawnSettings.SpawnEntry). Escolha UM jeito de ser sorteada: `weight` (1..100: o sorteio dos mods, que
  * juntos levam no máximo metade das vezes), `chance` (0..1: em sequência, na ordem, cada uma sorteia a sua chance) ou `fallback` + `weight`
@@ -5367,6 +5103,7 @@ export interface SpawnRule {
   /** Biomas: nomes completos (`mod:bioma`) e/ou `#tag` de bioma; só em mundo com biomas. */ biomes?: string[];
   /** Blocos em que pode nascer (nomes completos); `null` = em qualquer um. Padrão: grama de dia, qualquer um nas outras. */ ground?: string[] | null;
   /** Luz do dia (0..1) no momento. */ light?: { min?: number; max?: number };
+  /** The water column's depth at the spot (blocks, floor to surface); `water` rules only. */ depth?: { min?: number; max?: number };
   /** Qualquer outra condição. */ test?: (e: SpawnSpot) => boolean;
   weight?: number; chance?: number; fallback?: boolean;
   /** Quantos nascem juntos: [min, max] (1..32). */ group?: [number, number];
@@ -5509,7 +5246,7 @@ export interface SoundsApi {
   cue(name: string, data?: { delay?: number; strength?: number }): void;
 }
 /** Chave de zona: as do jogo (`lobby`, `campos`, `ermos`, `sombrias`) ou a de uma zona de mod (`mod:caminho`, registrada por `ctx.worldgen.zone`). Lista aberta. */
-export type WorldgenZone = 'lobby' | 'campos' | 'ermos' | 'sombrias' | (string & {});
+export type WorldgenZone = 'lobby' | 'quarentena' | 'campos' | 'ermos' | 'sombrias' | (string & {});
 export interface OreDesc {
   /** Nome completo do bloco (`mod:bloco`); só troca `mineclaude:stone`. */
   block: string;
@@ -5530,6 +5267,8 @@ export interface WorldgenApi {
   readonly cx: number; readonly cz: number; readonly x0: number; readonly z0: number;
   /** The generator's terrain version: 1 (every world made before terrain 2) or 2. Change what a step places only for 2 to keep terrain-1 worlds byte-identical. */
   readonly terrain: 1 | 2;
+  /** Is the mod step `name` (`mod:path`, no version) part of this generator? false in a region of an era from before that step: an old step can change what it places only when a newer one is active, and old regions stay byte-identical. */
+  stepActive(name: string): boolean;
   /** Hash puro em [0, 1): nada de `Math.random`, `Date` nem estado entre chamadas. */
   rand(salt: number, x?: number, y?: number, z?: number): number;
   get(lx: number, y: number, lz: number): string | null;
@@ -5542,6 +5281,10 @@ export interface WorldgenApi {
   biomeAt(wx: number, wz: number): string | null;
   /** O subsolo numa posição (profundidade, aquífero, sala de caverna) sem gerar nada; `null` num gerador sem subsolo (terreno 1). */
   undergroundAt(wx: number, y: number, wz: number): UndergroundInfo | null;
+  /** Stamps a registered blueprint: `at` = the WORLD position of its anchor; only the cells in this chunk are written (the same call from every chunk under it). Returns the cells written. */
+  stamp(name: BlueprintName | FullName, at: [number, number, number], opts?: StampOptions): number;
+  /** The world box [x0, y0, z0, x1, y1, z1] that `stamp` would cover. */
+  blueprintBox(name: BlueprintName | FullName, at: [number, number, number], opts?: { rot?: 0 | 1 | 2 | 3; mirror?: 'x' | 'z' | null }): [number, number, number, number, number, number];
 }
 export interface FeatureDesc {
   zones?: WorldgenZone[];
@@ -5989,6 +5732,18 @@ export interface WorldgenApiRegistry {
   structureSet(path: string, spec: StructureSetSpec): string;
   /** A PIECE SET (`<mod>:<path>`): pieces with connectors, pools, start, maxDepth, maxRadius, gap. Data, checked now. */
   structurePieces(path: string, spec: StructurePieceSet): string;
+  /**
+   * THE PLACEMENT REGISTRY (docs/structures-sdk-design.md §2.1): where every structure of every mod goes in a world of
+   * placementVersion 2. Classes are shared grids (the base game's: mineclaude:giant, major, waterform, minor, underground,
+   * small, sky); a kind joins a class's draw by weight; the distance matrix is kept by precedence. Data, checked now: the
+   * stage that builds a kind attaches its pure plan with `ctx.structures.placement.attach(kind, { plan, box?, centre? })`.
+   */
+  structures: {
+    registerClass(path: string, spec: PlacementClassSpec): string;
+    register(path: string, spec: PlacementKindSpec): string;
+    /** The gap (blocks, box to box) two classes or kinds keep; a kind's rule beats its class's. */
+    distance(a: FullName, b: FullName, blocks: number): void;
+  };
   /** SUBSOLO (docs/guia-de-mods.md 22.7): um modelo de SALA de caverna (`<mod>:<path>`) que o terreno 2 põe nos nós do grafo de cavernas, por profundidade e bioma. Passo de terreno (eras). */
   caveRoom(path: string, spec: CaveRoomSpec): string;
   /** Decoração acrescentada às salas de qualquer um (`rooms`: nomes completos; ausente = todas): estalactites, fungos, cristais. */
@@ -6013,13 +5768,13 @@ export interface WorldgenApiRegistry {
   generator(path: string, Type: new () => ChunkGenerator): string;
   /** Zona de mod (`mod:caminho`), anel (`from`) ou área (`contains`): entra no mesmo registro das zonas do jogo. As áreas são perguntadas antes dos anéis, na ordem de registro — então nunca antes do lobby e da quarentena do jogo, que se registram no bootstrap. */
   zone(path: string, Zone: new () => ZoneType): string;
-  /** Área por PAPEL: um lugar que o motor pergunta por aquilo que ele É. `lobby` (aqui não se edita, não explode e não nasce hostil), `quarantine`, `match` (um dos lugares em que uma partida acontece) ou um papel SEU declarado por `areaRole` (`"<mod>:<nome>"`). Quadrado de meia largura `r` em volta de (x, z), piso `y`; `zone` (chave de uma zona registrada) faz a zona de quem está dentro ser aquela. */
-  area(path: string, desc: { role: 'lobby' | 'quarantine' | 'match' | (string & {}); x: number; z: number; r: number; y?: number; zone?: string; box?: { pad?: number; below?: number; above?: number } }): string;
+  /** Área por PAPEL: um lugar que o motor pergunta por aquilo que ele É. `protected` (aqui não se edita, não explode, não se abre baú, nada se joga fora e a paleta do criativo some), `quarantine` ou um papel SEU declarado por `areaRole` (`"<mod>:<nome>"`). Quadrado de meia largura `r` em volta de (x, z), piso `y`; `zone` (chave de uma zona registrada) faz a zona de quem está dentro ser aquela. `dimension`: a área só existe nessa dimensão (sem ele, em todas); `modifier`: só enquanto esse modificador de mundo está ligado; `enclosed`: ninguém de fora entra andando (quem está num LUGAR não é barrado). */
+  area(path: string, desc: { role: 'protected' | 'quarantine' | (string & {}); x: number; z: number; r: number; y?: number; zone?: string; box?: { pad?: number; below?: number; above?: number }; dimension?: string; modifier?: string; enclosed?: boolean }): string;
   /**
-   * Declara um PAPEL de área seu e devolve o nome completo (`"<mod>:<path>"`), que a `area` aceita em `role`. Os três do motor
-   * (`lobby`, `quarantine`, `match`) já existem; um papel seu não muda nada no motor, quem pergunta por ele é o seu código
+   * Declara um PAPEL de área seu e devolve o nome completo (`"<mod>:<path>"`), que a `area` aceita em `role`. Os dois do motor
+   * (`protected`, `quarantine`) já existem; um papel seu não muda nada no motor, quem pergunta por ele é o seu código
    * (as funções `inArea`/`areasOf`/`areaAt` de `o registro de zonas`). `required: true` faz o BOOT recusar um jogo que não
-   * declarou nenhuma área para ele, nomeando o papel (é o que o lobby e a quarentena do motor são).
+   * declarou nenhuma área para ele, nomeando o papel (é o que a quarentena do motor é).
    */
   areaRole(path: string, desc?: { required?: boolean; description?: string }): string;
   /**
@@ -6036,7 +5791,7 @@ export interface WorldgenApiRegistry {
     /** Apelido de `disable`. */
     remove(target: FullName, opts?: ModifyOptions): void;
   };
-  /** Modificação das áreas, como `zones`. Muda `x`, `z`, `r`, `y`, `box` e `zone`; o lobby e a quarentena do jogo não mudam de lugar nem saem (o motor os lê uma vez ao subir), nem as de partida saem. */
+  /** Modificação das áreas, como `zones`. Muda `x`, `z`, `r`, `y`, `box` e `zone`; a quarentena do jogo não muda de lugar nem sai (o motor a lê uma vez ao subir). */
   areas: {
     modify(target: FullName, change: AreaPatch | ((area: AreaModifiableFields, info: ModifyInfo) => AreaModifiableFields | void), opts?: ModifyOptions): void;
     disable(target: FullName, opts?: ModifyOptions): void;
@@ -6045,6 +5800,10 @@ export interface WorldgenApiRegistry {
   };
   feature(path: string, desc: FeatureDesc): string;
   structure(path: string, desc: StructureDesc): string;
+  /** A structure that IS a blueprint: size from its footprint, orientation by hash, slots / onPlan per placement; its content hash goes into the step version. */
+  structure<N extends BlueprintName>(path: string, desc: BlueprintStructureSpec<N>): string;
+  /** The value `defineStructure` made. */
+  structure(def: StructureDefinition<string>): string;
   /**
    * Um TIPO de estrutura que o motor conhece pelo que ela faz, não pelo nome: `locator` é o localizador que um estágio seu
    * provê (`provides() { return { torreAt: (cx, cz) => ... } }`, valor ou `null`). `role` diz o que ela é para o motor
@@ -6392,7 +6151,256 @@ export declare function literal(name: string): CommandNode;
 export declare function text(key: string, args?: TranslatableText['args'], fallback?: string): TranslatableText;
 /** Sorteador 0..1 determinístico pela semente (o `Random.create(seed)` do Fabric): o mesmo texto devolve sempre a mesma sequência, em qualquer host. Use-o em vez de `Math.random` quando o sorteio tiver de ser o mesmo duas vezes (nos dois lados do jogo, ou de novo no boot seguinte). */
 export declare function seededRandom(seed: string): () => number;
+// ---------------------------------------------------------------------------------------------------------------------
+// BLUEPRINTS (docs/sdk-blueprints.md): structures as data files (`*.blueprint.json`, by NAME), stamped with rotation and
+// mirror, with named resources (slots, named blocks, regions, parts) that the code reaches TYPED. `sdk types` writes, into
+// the mod, `blocks.gen.d.ts` (every block the mod loads with and its states) and one `<x>.blueprint.d.json.ts` per
+// blueprint: both augment the global maps below. Without them the names fall back to `FullName` (nothing breaks).
+declare global {
+  /** Block name -> its typed states (`{}` for a block without states). Filled by the generated `blocks.gen.d.ts`. */
+  interface MineClaudeBlockStates {}
+  /** Blueprint name -> its named resources. Filled by the generated `<x>.blueprint.d.json.ts`. */
+  interface MineClaudeBlueprints {}
+  /** Handle kind (`kind` of a named block) -> its handle in the PLAN (`onPlan`). A mod augments it for its own `handleKind`. */
+  interface MineClaudeBlockHandles {
+    'mineclaude:block': PlanBlockHandle;
+    'mineclaude:chest': PlanChest;
+    'mineclaude:sign': PlanSign;
+    'mineclaude:door': PlanDoor;
+    'mineclaude:spawn': PlanSpawn;
+    'mineclaude:npc': PlanNpc;
+    'mineclaude:connector': PlanConnector;
+    'mineclaude:anchor': PlanBlockHandle;
+  }
+  /** What `import x from './x.blueprint.json'` gives with the generated types (`allowArbitraryExtensions`). */
+  interface MineClaudeBlueprintFile<N extends string> { readonly format: 'mineclaude-blueprint'; readonly id: N; readonly version: number }
+}
+type NoGen<M> = [keyof M] extends [never] ? true : false;
+/** A block name. STRICT (a typo fails to compile) once `sdk types` generated `blocks.gen.d.ts`; any `mod:name` before that. */
+export type BlockName = NoGen<MineClaudeBlockStates> extends true ? FullName : Extract<keyof MineClaudeBlockStates, string>;
+/** The typed states of a block (`BlockStateOf<'mod:stairs'>` = `{ facing: 'n' | 'e' | 's' | 'w'; half: 'bottom' | 'top' }`). */
+export type BlockStateOf<B extends string> = B extends keyof MineClaudeBlockStates ? MineClaudeBlockStates[B] : Record<string, StateValue>;
+/** A block, or a block with (part of) its state. */
+export type BlockRef = NoGen<MineClaudeBlockStates> extends true
+  ? FullName | { block: FullName; properties?: Record<string, StateValue> } | OptionalBlockRef
+  : BlockName | { [B in BlockName]: { block: B; properties?: Partial<BlockStateOf<B>> } }[BlockName] | OptionalBlockRef;
+/** `optionalBlock('othermod:x')`: a block of a mod that may be missing (checked at load; absent = the slot keeps its value, with a warning). */
+export interface OptionalBlockRef { readonly block: FullName; readonly properties?: Record<string, StateValue>; readonly optional: true }
+export declare function optionalBlock(block: FullName, properties?: Record<string, StateValue>): OptionalBlockRef;
+/** The names of the blueprints with generated types. */
+export type BlueprintName = Extract<keyof MineClaudeBlueprints, string>;
+type BP<N> = N extends keyof MineClaudeBlueprints ? MineClaudeBlueprints[N] : never;
+type BPKey<N, K extends string> = BP<N> extends Record<K, infer V> ? V : never;
+type HandleOf<K> = K extends keyof MineClaudeBlockHandles ? MineClaudeBlockHandles[K] : PlanBlockHandle;
+/** What every named block is in the plan: its name, kind, blueprint position, facing / side. */
+export interface PlanBlockHandle { readonly name: string; readonly kind: string; readonly at: readonly [number, number, number]; readonly facing?: 'n' | 'e' | 's' | 'w'; readonly side?: 'n' | 'e' | 's' | 'w' }
+export interface PlanChest extends PlanBlockHandle { loot?: FullName; items?: { item: FullName; count: number; slot?: number }[]; lock?: string }
+export interface PlanSign extends PlanBlockHandle { text?: string }
+export interface PlanDoor extends PlanBlockHandle { open?: boolean; locked?: boolean }
+export interface PlanSpawn extends PlanBlockHandle { mob: FullName; count?: number; radius?: number; respawn?: boolean }
+export interface PlanNpc extends PlanBlockHandle { npc: FullName; home?: boolean }
+export interface PlanConnector extends PlanBlockHandle { joint?: string; pool?: FullName | null; target?: string }
+/** A cell of the blueprint without a name: what `bp.at(x, y, z)` gives elsewhere. */
+export interface BlockCell { readonly x: number; readonly y: number; readonly z: number; readonly block?: BlockName; readonly properties?: Record<string, StateValue>; readonly slot?: string; readonly reserved?: 'void' | 'air' | 'ground' }
+export interface PlanPart { readonly name: string; readonly box: readonly number[]; remove(): void; keep(): void; readonly removed: boolean }
+/** The EDITABLE copy of a blueprint `onPlan` receives: handles by name and by position, parts, slots. Edits apply to this placement only. */
+export interface PlanBlueprint<N extends string> {
+  readonly name: N;
+  readonly size: readonly [number, number, number];
+  readonly hash: string;
+  readonly blocks: { readonly [K in keyof BPKey<N, 'blocks'>]: HandleOf<BPKey<N, 'blocks'>[K]> };
+  readonly parts: { readonly [K in BPKey<N, 'parts'> & string]: PlanPart };
+  readonly regions: { readonly [K in BPKey<N, 'regions'> & string]: { readonly box: readonly number[] } };
+  readonly slots: { set(slot: BPKey<N, 'slots'>, block: BlockRef): void; readonly names: readonly BPKey<N, 'slots'>[] };
+  /** The handle of the named block at a position (typed only for the named positions), a plain cell elsewhere. */
+  at<X extends number, Y extends number, Z extends number>(x: X, y: Y, z: Z): `${X},${Y},${Z}` extends keyof BPKey<N, 'at'>
+    ? HandleOf<BPKey<N, 'blocks'>[BPKey<N, 'at'>[`${X},${Y},${Z}`] & keyof BPKey<N, 'blocks'>]> : BlockCell;
+}
+/** The plan context: pure lookups and a hash, for one placement. */
+export interface PlanContext {
+  readonly x: number; readonly y: number; readonly z: number; readonly seed: number; readonly rot: 0 | 1 | 2 | 3; readonly mirror: 'x' | 'z' | null;
+  rand(salt: number, ...k: number[]): number;
+  biomeAt(x: number, z: number): string | null;
+  zoneAt(x: number, z: number): string;
+  heightAt(x: number, z: number): number;
+}
+export interface BlueprintStructureFields<N extends string> {
+  region: number;
+  chance: number;
+  zones?: WorldgenZone[];
+  biomes?: string[];
+  /** Turn by hash of the place (default true). */
+  rotate?: boolean;
+  /** Mirror by hash of the place (default false). */
+  mirror?: boolean;
+  /** Which existing blocks the stamp may overwrite (default 'any'). */
+  replace?: 'any' | 'air-and-plants' | BlockName[];
+  variant?: BPKey<N, 'variants'>;
+  /** Slot rules of this structure: a block, or a function of the plan context (`'paredes'` is not a slot: compile error). */
+  slots?: { [S in BPKey<N, 'slots'> & string]?: BlockRef | ((p: PlanContext) => BlockRef | null | undefined) };
+  /** Deterministic edits of each placement (loot of a chest, a part removed). */
+  onPlan?(p: PlanContext, bp: PlanBlueprint<N>): void;
+  /** Runs after the stamp, in each chunk (the api is clipped to the chunk). */
+  build?(api: StructureApi): void;
+}
+export interface BlueprintStructureSpec<N extends string> extends BlueprintStructureFields<N> { blueprint: N | MineClaudeBlueprintFile<N> }
+/** What `defineStructure` returns: hand it to `ctx.worldgen.structure(def)`. */
+export interface StructureDefinition<N extends string = string> extends BlueprintStructureFields<N> { readonly path: string; readonly blueprint: N }
+/** A blueprint structure as ONE typed value (slots, onPlan's `bp.blocks` and `bp.at` follow the generated types of the blueprint). */
+export declare function defineStructure<N extends BlueprintName>(path: string, spec: BlueprintStructureSpec<N>): StructureDefinition<N>;
+/** Options of a stamp: orientation, slots, variant, replace rule, seed (parts' chance and weighted slots). */
+export interface StampOptions { rot?: 0 | 1 | 2 | 3; mirror?: 'x' | 'z' | null; slots?: Record<string, BlockRef>; variant?: string; replace?: 'any' | 'air-and-plants' | string[]; seed?: number; removeParts?: string[]; keepParts?: string[] }
+/** The read-only description of a registered blueprint (`ctx.blueprints.get`). */
+export interface BlueprintInfo {
+  readonly name: string; readonly mod: string; readonly file: string | null; readonly hash: string; readonly version: number;
+  readonly size: readonly [number, number, number]; readonly anchor: readonly [number, number, number];
+  readonly slots: readonly string[]; readonly variants: readonly string[];
+  readonly regions: Readonly<Record<string, { box: readonly number[] }>>; readonly parts: Readonly<Record<string, { box: readonly number[]; chance?: number }>>;
+  readonly blocks: Readonly<Record<string, { at: readonly [number, number, number]; kind: string; facing?: string; side?: string; data: Readonly<Record<string, unknown>> }>>;
+  readonly meta: Readonly<Record<string, unknown>>;
+}
+/** `ctx.blueprints` (docs/sdk-blueprints.md). */
+export interface BlueprintsApi {
+  /** Registers `<mod>:<path>` from a `*.blueprint.json` file of the mod (path relative to the mod folder), an object or a JSON text. The file's `id` must be that name. */
+  register(path: string, file: string | object): string;
+  /** Every `*.blueprint.json` directly in a folder of `blueprints/` (`'village/'`), path = the file name. */
+  registerFolder(dir: string): string[];
+  /** After the load: the description of a blueprint, or null. */
+  get(name: string): BlueprintInfo | null;
+  list(): string[];
+  /** The format itself (pure): parse a text (throws on anything invalid), the canonical text, the content hash. */
+  parse(text: string): any;
+  serialize(bp: any): string;
+  hash(bp: any): string;
+}
+/** A field of a handle kind's plan schema: a type name (`'name'`, `'int'`...; a trailing `?` = optional) or the full spec. */
+export type HandleFieldSpec = 'string' | 'string?' | 'text' | 'text?' | 'name' | 'name?' | 'boolean' | 'boolean?' | 'int' | 'int?' | 'number' | 'number?' | 'items' | 'items?' | 'name_or_null' | 'name_or_null?'
+  | { type: 'string' | 'text' | 'name' | 'boolean' | 'int' | 'number' | 'items' | 'name_or_null'; optional?: boolean; min?: number; max?: number; description?: string };
+/** `ctx.structures` (registration side): the handle kinds of named blocks. In TS, augment `MineClaudeBlockHandles` with your handle. */
+export interface StructuresRegistryApi {
+  handleKind(path: string, spec: { plan?: Record<string, HandleFieldSpec>; marker?: boolean; blocks?: FullName[]; description?: string; needsSide?: boolean }): string;
+  kind(name: string): { id: string; marker: boolean; plan: Record<string, unknown> } | null;
+  kinds(): string[];
+}
+// ---------------------------------------------------------------------------------------------------------------------
+// O QUADRO DO CORPO e a GRAVIDADE DA DIMENSÃO (PLANO-ESPACO-REAL.md: no espaço não existe cima/baixo). São a MESMA
+// matemática que o motor usa dos dois lados — o navegador prevê o movimento e o servidor valida —, e é por isso que
+// elas vêm do SDK em vez de serem copiadas dentro de um mod. Quem as usa hoje é o modo `mineclaude:space`
+// (mods/mineclaude/planets/space-movement.ts).
+// ---------------------------------------------------------------------------------------------------------------------
+/** Uma amostra de gravidade para escrever: `x/y/z` é um "para baixo" UNITÁRIO, `g` a força em múltiplos da do jogo. */
+export interface GravitySample { x: number; y: number; z: number; g: number; corpo: string }
+/** Uma amostra nova, com o (0, −1, 0) do mundo normal. */
+export declare function newGravitySample(): GravitySample;
+/** Esta amostra tem "para baixo"? Abaixo de um milésimo de g não há: é orientação livre (longe de todo corpo). */
+export declare function hasDown(sample: GravitySample): boolean;
+/** Um quadro novo (`{ right, up, forward }`), com a base de sempre (pés em +y, olhando para −z). */
+export declare function newFrame(): BodyFrame;
+/**
+ * O QUADRO do corpo a partir de um "para baixo" (não precisa ser unitário) e de um yaw. `down` de comprimento zero é
+ * orientação livre, e aí o quadro é o de sempre girado pelo yaw. Escreve em `out` quando ele é dado: um passo de
+ * física não aloca nada.
+ */
+export declare function bodyFrame(down: { x: number; y: number; z: number }, yaw: number, out?: BodyFrame): BodyFrame;
+/**
+ * Dá a uma DIMENSÃO o campo de gravidade dela: `(pos, out) => out`, uma função PURA da posição, calculada igual no
+ * servidor e no navegador (então a orientação é DERIVADA e não viaja na rede). `null` devolve a dimensão ao (0, −1, 0)
+ * constante do mundo normal, que é o que toda dimensão tem enquanto ninguém registra nada.
+ */
+export declare function setGravityField(
+  dimension: FullName,
+  field: ((pos: { x: number; y: number; z: number }, out: GravitySample) => GravitySample) | null,
+): unknown;
+/** Uma coordenada sem limite num eixo: o código do setor (base 62, `0-9a-zA-Z`, com sinal) + o local medido do CENTRO do
+ *  setor, em [-512, 512). Setores centrados: o setor `s` vai de `s*1024 - 512` a `s*1024 + 512`, e o spawn (0, 64, 0) é o
+ *  centro do setor `0.0.0` (`'0.0.0 : 0, 64, 0'`). */
+export interface AxisPos { sector: string; local: number }
+/** Uma posição sem limite: um `AxisPos` por eixo. */
+export interface WorldPos { x: AxisPos; y: AxisPos; z: AxisPos }
+/**
+ * O sistema de posição sem limite do motor (setores). O mesmo código que o motor usa, nos dois lados.
+ * Toda chamada da API que recebe uma posição (`world.setBlock`, `player.teleport`, `world.spawnMob`...) aceita também um
+ * `WorldPos` (`worldPos.parsePos('1b.0.-1 : 12, 64, -150')`); números simples `{ x, y, z }` continuam valendo como sempre.
+ * Não há limite numérico em nenhum eixo (coordenadas exorbitantes, 2026-12-09): `MAX_ENGINE_COORD` é só o maior número
+ * LOCAL que o motor aceita no mundo em que o código roda; além dele, `player.teleport(worldPos)` e o `/tp setor`.
+ */
+export declare const worldPos: {
+  readonly SECTOR_SIZE: number;
+  /** Metade de um setor (512): os locais ficam em [-SECTOR_HALF, SECTOR_HALF). */
+  readonly SECTOR_HALF: number;
+  readonly MAX_ENGINE_COORD: number;
+  isSectorCode(code: unknown): boolean;
+  encodeSector(n: bigint | number): string;
+  decodeSector(code: string): bigint;
+  fromCoord(v: number): AxisPos;
+  toCoord(a: AxisPos): number;
+  /** Traz cada local para [-512, 512), andando o setor quanto precisar (`'0.0.0 : 600, 64, 0'` vira `'1.0.0 : -424, 64, 0'`). */
+  normalize(p: WorldPos): WorldPos;
+  formatSectors(p: WorldPos): string;
+  parseSectors(text: string): [string, string, string];
+  formatPos(p: WorldPos): string;
+  parsePos(text: string): WorldPos;
+  /** Um número simples como coordenada VERDADEIRA num eixo (exato para qualquer float; 1e30 é exatamente 1e30). */
+  axisOfNumber(v: number): AxisPos;
+  worldPosOfNumbers(x: number, y: number, z: number): WorldPos;
+  /** A coordenada verdadeira inteira de um eixo, em texto decimal (a qualquer distância). */
+  axisText(a: AxisPos): string;
+};
 /** Um argumento com tipo; o valor vai para `e.args[name]`. */
+/** The maths of swimming (docs/sdk-swimming.md): what SwimMob is made of, for a mod that steers its own swimmer or draws a school. */
+export declare const swim: {
+  clamp(v: number, lo: number, hi: number): number;
+  wrapAngle(a: number): number;
+  /** Exponential approach of `v` toward `want` at `rate` (1/s) over `dt` (s). */ approach(v: number, want: number, rate: number, dt: number): number;
+  /** One inertia step of a velocity toward `want`, each axis clamped to `cap`. */ easeVelocity(v: { x: number; y: number; z: number }, want: readonly number[], rate: number, dt: number, cap?: number): { x: number; y: number; z: number };
+  limit(v: readonly number[], max: number): [number, number, number];
+  /** The yaw facing the horizontal direction (x, z) (yaw 0 looks toward -z). */ yawOf(x: number, z: number): number;
+  /** The unit vector of a yaw and a pitch (pitch > 0: up). */ dirOf(yaw: number, pitch?: number): [number, number, number];
+  toward(a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }, speed: number): [number, number, number];
+  away(me: { x: number; y: number; z: number }, from: { x: number; y: number; z: number }, speed: number, level?: number): [number, number, number];
+  newWander(rnd: () => number, yaw?: number): { yaw: number; pitch: number; turn: number; climb: number; next: number };
+  wanderStep(w: { yaw: number; pitch: number; turn: number; climb: number; next: number }, rnd: () => number, t: number, dt: number, turn?: number, climb?: number): { yaw: number; pitch: number; turn: number; climb: number; next: number };
+  /** The heights the feet may take (lo..hi) and prefer (at0..at1) in a column from `floor` to `top`. */ bandRange(top: number, floor: number, height: number, band?: SwimBand): { lo: number; hi: number; at0: number; at1: number };
+  /** The vertical speed that keeps feet `y` inside the band. */ holdBand(y: number, r: { lo: number; hi: number; at0: number; at1: number }, gain?: number, max?: number): number;
+  clearWay(water: (x: number, y: number, z: number) => boolean, x: number, y: number, z: number, dir: readonly number[], reach: number): boolean;
+  /** The nearest free direction to `dir` (unit), or null when nothing around is water. */ avoid(water: (x: number, y: number, z: number) => boolean, x: number, y: number, z: number, dir: readonly number[], reach: number, side?: number): [number, number, number] | null;
+  /** The sea's current at (x, y, z) at time t (s) under the surface `top`: a pure function, the same on every side. */ currentAt(x: number, y: number, z: number, t: number, top?: number): [number, number, number];
+  /** Separation / alignment / cohesion over a few neighbours: a velocity change. */ groupSteer(me: { x: number; y: number; z: number }, others: ReadonlyArray<{ x: number; y: number; z: number; vx?: number; vy?: number; vz?: number }>, o?: { sep?: number; ali?: number; coh?: number; r?: number }): [number, number, number];
+  readonly SWIM_DEFAULTS: SwimOptions;
+  /** The lowest a swimmer goes in `world` (`e.world`; anything with the world's `minY`): 8 under the world's lowest cell, inside the
+   *  10 under it where the engine takes a mob out. -8 where the floor is y 0; a terrain-3 world has no floor (minY -2^24), nor its seas. */
+  swimFloorY(world?: { readonly minY?: number } | null): number;
+  swimAi(mob: object, e: MobAiEvent): MobAiDecision | null;
+  swimTravel(mob: object, e: MobTravelEvent): void;
+  senseColumn(sw: Record<string, any>, S: SwimOptions, water: (x: number, y: number, z: number) => boolean, x: number, cy: number, z: number, now: number): boolean;
+  waterFnOf(e: MobAiEvent): (x: number, y: number, z: number) => boolean;
+  /** A fish school drawn as ONE mob: the boids every browser runs round the server's single entity (cruise, mill, alarm, flee; the fountain round a threat, the flash on a hit, the count following the health). */
+  readonly school: {
+    readonly SIM_DT: number; readonly MAX_STEPS: number; readonly MAX_FISH: number; readonly FLASH_HOLD: number; readonly REFORM: number; readonly DROP_TIME: number; readonly DEATH_TIME: number; readonly FEAR_R: number;
+    readonly SHAPE: Readonly<Record<'cruise' | 'mill' | 'alarm' | 'flee', { readonly across: number; readonly along: number; readonly speed: number; readonly mill: number; readonly align: number }>>;
+    rng(seed: number): () => number;
+    createSchool(seed: number, n?: number, cx?: number, cy?: number, cz?: number): SwimSchool;
+    flash(sc: SwimSchool, strength?: number): void;
+    killSchool(sc: SwimSchool): void;
+    countFor(n: number, h: number): number;
+    setHealth(sc: SwimSchool, h: number): void;
+    stepSchool(sc: SwimSchool, dt: number, env: SwimSchoolEnv): void;
+    fishAt(sc: SwimSchool, f: SwimFish, out: { x: number; y: number; z: number }): { x: number; y: number; z: number };
+    fishFade(sc: SwimSchool, f: SwimFish): number;
+    spread(sc: SwimSchool): number;
+    polarization(sc: SwimSchool): number;
+  };
+};
+/** One fish of a `swim.school` school. */
+export interface SwimFish { x: number; y: number; z: number; vx: number; vy: number; vz: number; phase: number; size: number; alive: boolean }
+/** A `swim.school` school: its fish and its clocks. */
+export interface SwimSchool { readonly fish: SwimFish[]; readonly n: number; alive: number; time: number; flash: number; dying: number; cx: number; cy: number; cz: number }
+/** What the school is told each frame: the centre (the mob's middle), its heading, its mood and the water round it. */
+export interface SwimSchoolEnv {
+  cx: number; cy: number; cz: number; hx?: number; hz?: number; mode?: string;
+  threats?: ReadonlyArray<{ x: number; y: number; z: number }>; top?: number | null; floor?: number | null;
+  water?: ((x: number, y: number, z: number) => boolean) | null; active?: number;
+}
 export declare function argument(name: string, type: ArgumentTypeDescriptor | BuiltinArgumentType | (string & {})): CommandNode;
 /** Construtores de tipos de argumento (para `argument`). */
 export declare const ArgumentTypes: {
@@ -6429,7 +6437,7 @@ export interface CommandDef {
   admin?: boolean;
   /** Mais fino que `admin`: uma função do jogador; quem não passa vê "Comando desconhecido". */
   requires?: CommandRequires;
-  /** `'world'` (padrão): só no mundo; `'all'`: também no lobby e nas partidas. */
+  /** `'world'` (padrão): só no mundo; `'all'`: também nos lugares (`ctx.places`). */
   rooms?: 'world' | 'all';
   /** Outros nomes para o mesmo comando (até 8). Despacham e completam com Tab; o `/ajuda` lista só o nome real. */
   aliases?: string[];
@@ -6723,6 +6731,8 @@ export interface ServerLookup {
   playersNear(target: LookupTarget, radius?: number): PlayerApi[];
   /** Quem RECEBE esse lugar hoje (a mesma caixa do `state`/`mobs`). Mob que já foi embora: `[]`. */
   playersTracking(target: LookupTarget): PlayerApi[];
+  /** O relógio de JOGO (ms), o mesmo de `e.server.gameTime()` e do `e.now` dos mobs (docs/game-clock.md); 0 antes do servidor subir. */
+  gameTime(): number;
 }
 
 // ---------------------------------------------------------------- interface (só no navegador)
@@ -6824,7 +6834,7 @@ export interface GuiFrame {
 }
 export interface HudFrame extends GuiFrame {
   /** O estado do HUD (vida, fome, armadura, ar, hotbar, xp, efeitos, nome do item) e onde o jogo o desenha. */
-  readonly hud: { readonly state: Readonly<Record<string, unknown>>; readonly layout: { x0: number; y0: number; barW: number; slot: number; gap: number; px: number; rowY: number }; drawStack(ctx: CanvasRenderingContext2D, stack: unknown, x: number, y: number, px: number, selected: boolean): void };
+  readonly hud: { readonly state: Readonly<Record<string, unknown>>; readonly layout: { x0: number; y0: number; barW: number; slot: number; gap: number; px: number; rowY: number; /** Como o jogador quer a vida e a fome (Opções > Interface): `side` barras laterais (padrão), `block` bloco sobre a barra rápida, `icons` ícones. */ mode: 'side' | 'block' | 'icons'; /** As caixas com nome que o layout devolveu (o do jogo: `hotbar`, `offhand`, `level`, `vitalsLeft`, `vitalsRight`, `xp`, `effectsGood`, `effectsBad` (e `effects`, o mesmo que `effectsBad`), `itemName`), em pixels de GUI; mudam com `mode`. */ boxes: Readonly<Record<string, GuiBox>> }; drawStack(ctx: CanvasRenderingContext2D, stack: unknown, x: number, y: number, px: number, selected: boolean): void };
   /** O desenho que estava debaixo deste na cadeia (o do jogo, ou o do mod anterior): chame para embrulhar em vez de refazer. `null` quando não há. */
   readonly previous: ((ctx: CanvasRenderingContext2D, frame?: HudFrame) => void) | null;
 }
@@ -6848,7 +6858,7 @@ export interface HudElementOpts extends GuiChainOpts {
 export type HudElementId =
   | 'miscOverlays' | 'crosshair' | 'breakBar' | 'blockName'
   | 'hotbar' | 'xp' | 'effects' | 'health' | 'food' | 'armor' | 'air' | 'itemName'
-  | 'modeBadge' | 'zoneTitle' | 'bigTitle' | 'voteBar' | 'gamesBanner' | 'shopHud'
+  | 'modeBadge' | 'zoneTitle' | 'bigTitle'
   | 'debug' | 'online' | 'chat' | 'playerList';
 export type HudElementDraw = (ctx: CanvasRenderingContext2D, frame: HudFrame) => void;
 /** O HUD como lista ordenada de elementos com nome (`HudElementRegistry`): o jogo base registra cada peça que tem. */
@@ -7008,6 +7018,7 @@ export interface GuiUiKit {
   /** Pixels de tela por pixel de GUI. */ readonly px: number;
   /** Desenha depois de todo o resto (a lista aberta de um dropdown). */ later(fn: () => void): void;
   /** A caixa de dica desenhada num lugar fixo (a forma é a do skin registrado). */ tipBox(x: number, y: number, lines: string[] | string): void;
+  /** O véu: escurece o mundo atrás de uma tela que toma o mouse (a cor `veil` do tema, ou a dada). Chame antes do painel. */ veil(color?: string): void;
 }
 /** O MESMO kit em HTML (`o kit em DOM`), para a tela em DOM de um mod e para os componentes de um menu. */
 export interface GuiDomKit {
@@ -7076,7 +7087,7 @@ export interface GuiSkin {
   tooltip(g: GuiDraw, x: number, y: number, w: number, h: number, lines: string[], theme: GuiTheme): void;
 }
 /** Um dos menus em HTML do jogo (o registro de menus). O mod base registra os seis; um mod troca, embrulha ou escuta. */
-export type MenuId = 'entry' | 'pause' | 'options' | 'death' | 'shop' | 'trade';
+export type MenuId = 'entry' | 'pause' | 'options' | 'death' | 'trade';
 /** O que o motor sabe fazer com o HTML daquele menu: `show`/`hide`/`refresh` sempre, e o que mais aquele menu tiver (a pausa tem `page` e `escape`, a morte tem `text`). */
 export type MenuHost = Record<string, (...a: any[]) => any>;
 /** A cadeia de baixo: o menu que estava registrado antes deste (o do jogo base, por exemplo). */
@@ -7218,6 +7229,8 @@ export interface GuiApi {
   anchored(name: string, tree: GuiAnchoredNode, opts?: { priority?: number; animates?(): boolean }): void;
   /** A caixa de uma âncora dentro de `parent`, para quem desenha à mão (a mesma regra das camadas ancoradas). Números inteiros. */
   place(anchor: GuiAnchor | null | undefined, parent: GuiBox): GuiBox;
+  /** As caixas de todos os nós com `id` de uma árvore ancorada, sem desenhar: `{ [id]: GuiBox }`. Para peças desenhadas à mão que ficam em relação à tela E umas às outras (o HUD do jogo: a barra rápida no meio de uma fila, as barras de vida de cada lado). */
+  boxes(tree: GuiAnchoredNode, parent: GuiBox): Record<string, GuiBox>;
   /** Camada desenhada depois do HUD; maior prioridade por cima (-1000..1000). Até 16 por mod. Se lançar, é desligada. */
   layer(name: string, desc: { draw(ctx: CanvasRenderingContext2D, frame: GuiFrame): void; priority?: number; animates?(): boolean }): void;
   /** O HUD como lista ordenada de elementos com nome: insere antes/depois, embrulha e tira peças (o jogo registra as dele). */
@@ -7241,7 +7254,7 @@ export interface GuiApi {
   /** A forma dos componentes das telas (o tema são só as cores): cada parte é draw(g, ...args, theme); g = { rect, text, textWidth, item, ctx, px } em pixels de GUI. O jogo registra a dele (mods/mineclaude/gui/skin), um mod sobrepõe parte por parte. */
   skin(parts: Partial<GuiSkin>): void;
   /** A linha da barra rápida de onde toda peça do HUD mede, em pixels de tela. O jogo registra a dele (mods/mineclaude/gui/layout.js); vários mods formam cadeia e o de cima recebe o de baixo em `previous`. Sem layout o HUD não é desenhado. */
-  hudLayout(place: (e: { width: number; height: number; px: number; count: number }, previous: ((e: { width: number; height: number; px: number; count: number }) => { x0: number; y0: number; barW: number; slot: number; gap: number; rowY: number }) | null) => { x0: number; y0: number; barW: number; slot: number; gap: number; rowY: number }, opts?: GuiChainOpts): void;
+  hudLayout(place: (e: { width: number; height: number; px: number; count: number }, previous: ((e: { width: number; height: number; px: number; count: number }) => { x0: number; y0: number; barW: number; slot: number; gap: number; rowY: number }) | null) => { x0: number; y0: number; barW: number; slot: number; gap: number; rowY: number; boxes?: Record<string, GuiBox> }, opts?: GuiChainOpts): void;
   /** Como um caractere acentuado é desenhado: o glifo de `base` mais `above` (até 3 linhas de '#'/'.', 3 linhas acima do glifo, 1 coluna adentro) e/ou `below` (pontos [dx, dy], como a cedilha). */
   accent(ch: string, desc: { base: string; above?: string[]; below?: [number, number][] }): void;
   /** Os ícones 9×9 de vida/fome/armadura/ar: '#' cheio, 'o' contorno, 'h' brilho, '.' vazio. */
@@ -7262,7 +7275,7 @@ export interface ServerUi {
   canvas(desc: CanvasUiDesc): never;
   panel(desc: PanelDesc): never;
   hud(desc: HudDesc): never;
-  gui: { menu(...a: unknown[]): never; pausePage(...a: unknown[]): never; pausePages: { replace(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never }; menus: { replace(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never; open(...a: unknown[]): never; close(...a: unknown[]): never }; layer(...a: unknown[]): never; anchored(...a: unknown[]): never; place(...a: unknown[]): never; screen(...a: unknown[]): never; theme(...a: unknown[]): never; hudPart(...a: unknown[]): never; font(...a: unknown[]): never; icon(...a: unknown[]): never; skin(...a: unknown[]): never; accent(...a: unknown[]): never; hudLayout(...a: unknown[]): never; screenEvents(...a: unknown[]): never; widgets(...a: unknown[]): never; widget: { (...a: unknown[]): never; modify(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never }; hud: { add(...a: unknown[]): never; addFirst(...a: unknown[]): never; addBefore(...a: unknown[]): never; addAfter(...a: unknown[]): never; replace(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never } };
+  gui: { menu(...a: unknown[]): never; pausePage(...a: unknown[]): never; pausePages: { replace(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never }; menus: { replace(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never; open(...a: unknown[]): never; close(...a: unknown[]): never }; layer(...a: unknown[]): never; anchored(...a: unknown[]): never; place(...a: unknown[]): never; boxes(...a: unknown[]): never; screen(...a: unknown[]): never; theme(...a: unknown[]): never; hudPart(...a: unknown[]): never; font(...a: unknown[]): never; icon(...a: unknown[]): never; skin(...a: unknown[]): never; accent(...a: unknown[]): never; hudLayout(...a: unknown[]): never; screenEvents(...a: unknown[]): never; widgets(...a: unknown[]): never; widget: { (...a: unknown[]): never; modify(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never }; hud: { add(...a: unknown[]): never; addFirst(...a: unknown[]): never; addBefore(...a: unknown[]): never; addAfter(...a: unknown[]): never; replace(...a: unknown[]): never; remove(...a: unknown[]): never; ids(...a: unknown[]): never } };
 }
 
 // ---------------------------------------------------------------- ctx
@@ -7608,6 +7621,91 @@ export interface RenderApi {
   shadeMaterial<T>(material: T, options?: { mode?: 'auto' | 'lit' | 'basic' }): T;
   /** The player's graphics right now (read-only snapshot): the preset and which features are on. */
   graphics(): Readonly<GraphicsInfo>;
+  /**
+   * The mod's own MOVING LIGHTS (a glowing mob, a projectile, an explosion's flash, a beam): the light of a placed block,
+   * flooded around the point on the fly, never through a wall. On the server, in a Worker, without WebGL2 or with the
+   * player's "Luzes dinâmicas" off, `add` gives a handle that does nothing. See docs/dynamic-lights.md.
+   */
+  lights: DynamicLightsApi;
+}
+/** The light an item gives when held (and dropped). `level` 1..14 is a block's `light` (the torch is 14). */
+export interface HeldLight {
+  level: number;
+  /** '#rrggbb' (sRGB) or [r, g, b] linear 0..1; default the warm torch colour. */
+  color?: string | [number, number, number];
+  /** blocks it reaches, 1..32 (default `level`, one level per block like a placed torch). */
+  reach?: number;
+  /** a beam along where the holder looks: half-angle 2..80 degrees, `soft` degrees of soft rim. */
+  cone?: { angle: number; soft?: number };
+}
+export interface DynamicLightDesc {
+  x: number; y: number; z: number;
+  /** 1..14, like a block's `light`. */
+  level: number;
+  color?: string | [number, number, number];
+  reach?: number;
+  /** a beam: where it points, its half-angle (2..80 degrees) and soft rim. */
+  cone?: { dir: [number, number, number]; angle: number; soft?: number } | null;
+  /** 0..1: how much its brightness trembles (a flame is ~0.15). The page rewrites the volume, it does not flood again. */
+  flicker?: number;
+  /** 0..2: drawn before nearer lights when the player's cap is short. The player's own held light always comes first. */
+  priority?: number;
+}
+export interface DynamicLightHandle {
+  readonly alive: boolean;
+  move(x: number, y: number, z: number): void;
+  set(changes: Partial<DynamicLightDesc>): void;
+  remove(): void;
+}
+/** What a light can follow on the page: a mob, a player, a projectile or a dropped item, by its id. */
+export type DynamicLightTarget =
+  | { kind: 'mob' | 'player' | 'projectile' | 'drop'; id: number | string }
+  | { mob: number } | { player: number | string } | { projectile: number } | { drop: number };
+/** A light carried by an entity: where on it (`offset`, blocks in its frame: x right, y up, z forward; times its size). */
+export interface AttachedLightDesc extends Omit<DynamicLightDesc, 'x' | 'y' | 'z'> {
+  offset?: [number, number, number];
+}
+export interface AttachedLightHandle {
+  readonly alive: boolean;
+  set(changes: Partial<AttachedLightDesc>): void;
+  remove(): void;
+}
+export interface DynamicLightsApi {
+  /** A light at a world point; at most 64 per mod at once (attached ones count too). Throws on bad fields. */
+  add(desc: DynamicLightDesc): DynamicLightHandle;
+  /**
+   * A light that FOLLOWS an entity the page draws (it moves and turns with it; a cone points where the entity faces,
+   * along the flight for a projectile). Nothing is drawn while the page does not see the entity; `remove` when done.
+   */
+  attach(target: DynamicLightTarget, desc: AttachedLightDesc): AttachedLightHandle;
+  /**
+   * A FLASH at a point that fades out by itself in `fade` seconds (0.05..10): an explosion, a spell, a muzzle. The page
+   * merges flashes of the same look within ~2.5 blocks. -> false without a page, or with 32 of this mod's still fading.
+   */
+  flash(desc: Omit<DynamicLightDesc, 'cone' | 'flicker'> & { fade: number }): boolean;
+  /** The player sees moving lights now. */
+  enabled(): boolean;
+  /** How many of this mod's lights are alive. */
+  count(): number;
+}
+/**
+ * A type's declared LIGHT (docs/dynamic-lights.md): a mob's or a projectile's `light`, a particle kind's `light` (each
+ * burst flashes), a placed block's `dynamicLight`. Types are synced registries: no message, the page knows them.
+ *   level 1..14, color, reach 1..32, flicker 0..1, priority 0..2 — everywhere;
+ *   cone { angle, soft? } — a mob (along its facing; `dir` in its frame, default straight ahead) or a projectile (along
+ *     the flight, no `dir`); a block's cone needs `dir` in world axes; a particle has none;
+ *   offset [x, y, z] (|v| <= 4) — a mob (x right, y up, z forward from its feet, times its size) or a block (from the
+ *     cell's centre); fade 0.05..10 s — a particle only (default 0.4).
+ */
+export interface LightSource {
+  level: number;
+  color?: string | [number, number, number];
+  reach?: number;
+  cone?: { angle: number; soft?: number; dir?: [number, number, number] } | null;
+  flicker?: number;
+  priority?: number;
+  offset?: [number, number, number];
+  fade?: number;
 }
 /** `ctx.render.graphics()`: the player's graphics preset (Options → Gráficos) and its features. */
 export interface GraphicsInfo {
@@ -7619,6 +7717,8 @@ export interface GraphicsInfo {
   bloom: boolean;
   /** A curvatura do planeta: o mundo se dobra para longe conforme a altitude (presets Médio e acima). */
   planetCurve: boolean;
+  /** As luzes dinâmicas (a tocha na mão ilumina em volta): ligadas em todos os presets, com WebGL2. */
+  dynamicLights: boolean;
 }
 
 /** O `ctx` de `register(ctx)` (congelado). O mesmo código roda no servidor e no navegador. */
@@ -7671,8 +7771,6 @@ export type GoalMessage = Text | ((...args: any[]) => Text);
 export interface ChatExtras {
   /** O aviso grande no meio da tela: `big` é a letra grande (um número, um nome), `small` a linha pequena embaixo. */
   title?: { big: Text; small?: Text };
-  /** A barra de notas 1 a 5 da votação do lote de `owner` (um nome), que some em `secs` segundos; `false` desliga a barra (ex.: o dono do lote, que não vota nele). */
-  vote?: { owner: string; secs: number } | false;
 }
 /**
  * `ctx.lang`: os idiomas do mod, o equivalente de `assets/<ns>/lang/<code>.json` do Fabric. Os arquivos
@@ -7795,6 +7893,8 @@ export interface ModContextBase {
   attributes: AttributesApi;
   /** O movimento do jogador como dado (docs/sdk-movement.md): o perfil de velocidades, pulo, aceleração e tetos. */
   movement: MovementApi;
+  /** HABILIDADES e ÁRVORE DE TALENTOS (docs/guia-de-mods.md §48): habilidades com níveis de números, galhos e nós. Os dois lados. */
+  abilities: AbilitiesApi;
   /** Os MODIFICADORES DE MUNDO (`WorldModifierType`): os interruptores com nome da tela "Criar mundo", as predefinicoes e o que cada um embrulha (docs/guia-de-mods.md 47). */
   modifiers: ModifiersApi;
   rules: RulesApi;
@@ -7804,6 +7904,8 @@ export interface ModContextBase {
   systems: SystemsApi;
   /** Só no servidor: as ESTADIAS (`StayType`), lugares do mundo em que se entra com as coisas guardadas. */
   stays: StaysApi;
+  /** Só no servidor: os LUGARES (`PlaceType`), fora do mundo, para onde se vai e de onde se volta. */
+  places: PlacesApi;
   /** Só no servidor: os GRUPOS (`PartyType`), jogadores que andam juntos. */
   parties: PartiesApi;
   /** As CENAS da vitrine ao vivo da home (`ShowcaseSceneType`): onde a câmera olha e como ela voa, antes de entrar. */
@@ -7814,8 +7916,6 @@ export interface ModContextBase {
   permissions: PermissionsApi;
   /** A AJUDA da pausa (`HelpSectionType`): as três tabelas da aba "Atalhos e comandos". */
   help: HelpApi;
-  /** Só no servidor: minigames/salas como classes (`MinigameType`). */
-  rooms: RoomsApi;
   loot: LootApi;
   /** As capas que se ganham jogando e as marcas que as destravam. */
   cosmetics: CosmeticsApi;
@@ -7834,6 +7934,10 @@ export interface ModContextBase {
   potions: PotionsApi;
   fluids: FluidsApi;
   worldgen: WorldgenApiRegistry;
+  /** Blueprints: structures as `*.blueprint.json` data files (docs/sdk-blueprints.md). */
+  blueprints: BlueprintsApi;
+  /** Handle kinds of the named blocks of blueprints (`handleKind`). */
+  structures: StructuresRegistryApi;
   dimensions: DimensionsApi;
   sounds: SoundsApi;
   textures: TexturesApi;
@@ -7884,8 +7988,12 @@ export interface DimensionDefinition {
   clientGenerates?: boolean;
   /** Até onde (em blocos da origem: o maior entre |x| e |z|) um jogador desta dimensão anda; passando disso, o servidor o devolve. Sem ele vale a borda do mundo do servidor. Para dimensão cujo chão fica longe da origem (um gêmeo de uma região distante do Overworld). 1..1000000. */
   border?: number;
-  createGenerator(seed: number, api: { size: number; height: number; block(name: string): number }): {
+  createGenerator(seed: number, api: { size: number; height: number; sectionSize: number; sectionVolume: number; generatedSections: number; block(name: string): number }): {
     generateChunk(cx: number, cz: number): Uint16Array; heightAt(x: number, z: number): number;
+    /** SECIONADO (opcional, com generateSection): toda seção de 16³ desta coluna em que o gerador poderia pôr bloco, `[sLo, sHi]` inclusive, ou null. Limite superior barato (uma caixa envolvente): seção dentro dele ainda pode vir vazia. É o que deixa o terreno GERADO passar da faixa densa de `height` — uma esfera inteira de blocos no espaço, por exemplo. */
+    sectionSpan?(cx: number, cz: number): [number, number] | null;
+    /** SECIONADO (opcional, com sectionSpan): as células de UMA seção de 16³ em qualquer y (`sectionVolume` delas, índice `(ly * 16 + lz) * 16 + lx`), ou null quando o cubo todo é ar — e null não custa nada (nem memória, nem rede, nem malha). Puro e determinístico como o generateChunk: servidor, navegador e Worker rodam o mesmo. */
+    generateSection?(cx: number, sy: number, cz: number): Uint16Array | null;
   };
 }
 /** Helpers que CONSTROEM um `createGenerator` pros formatos comuns de dimensão (ctx.dimensions.terrain). Puros e determinísticos (ignoram a seed). NOTA: nomes `void`/`flat` são proposta, pendentes do dono. */
@@ -8024,6 +8132,10 @@ export interface ClientView {
   surfaceAt(x: number, z: number): { y: number; block: string | null; water: number | null } | null;
   /** O mesmo para uma ÁREA de `n` x `n` colunas (até 65), de `step` em `step` blocos a partir de (x0, z0), calculada num Worker do pipeline de chunks: um gerador frio numa região longe nunca trava o quadro. Promise de `{ n, step, y, water, block }` (`y`/`water` em linhas de `n`; `water` = -2147483648 em terra seca; `block` os nomes), ou de `null` se os Workers caíram; `null` na hora quando a página não tem Workers gerando (aí use `surfaceAt` dentro de um orçamento). */
   surfaceArea(x0: number, z0: number, n: number, step?: number): Promise<{ n: number; step: number; y: Int32Array; water: Int32Array; block: (string | null)[] } | null> | null;
+  /** As habilidades do jogador local (protocolo 110, docs/guia-de-mods.md §48), ou `null` fora de uma sessão. */
+  abilities(): { on: boolean; levels: Record<string, number>; nodes: string[]; spent: number; xpLevel: number; points: number } | null;
+  /** Pede ao servidor para liberar um nó da árvore; a resposta chega como um `abilities()` novo. `false` fora de uma sessão. */
+  unlockTalent(node: string): boolean;
   /** Uma chave curta e estável do mundo e da dimensão em que a página está (`'w' + 8 hex`), para guardar dados do mod por mundo (no localStorage); `null` fora de um mundo. */
   worldKey(): string | null;
   /** A altura do chão (topo da colisão: laje 0,5, escada pelo degrau) na coluna do ponto (x, z), descendo de `y` até `depth` blocos (1..16, padrão 4); null se não carregada ou nada no caminho. Para pés que pisam no bloco de verdade. */
@@ -8265,13 +8377,12 @@ export interface SdkExports {
   ModifierPresetType: typeof ModifierPresetType;
   PlayerSystemType: typeof PlayerSystemType;
   StayType: typeof StayType;
+  PlaceType: typeof PlaceType;
   FirstSessionType: typeof FirstSessionType;
   PartyType: typeof PartyType;
   ShowcaseSceneType: typeof ShowcaseSceneType;
   ServerRuleType: typeof ServerRuleType;
   HelpSectionType: typeof HelpSectionType;
-  MinigameType: typeof MinigameType;
-  SoloRoomType: typeof SoloRoomType;
   SpawnRuleType: typeof SpawnRuleType;
   BondWithRiderGoal: typeof BondWithRiderGoal;
   BreedGoal: typeof BreedGoal;
@@ -8309,6 +8420,7 @@ export interface SdkExports {
   MobRenderer: typeof MobRenderer;
   MobType: typeof MobType;
   NeutralMob: typeof NeutralMob;
+  SwimMob: typeof SwimMob;
   ParticleEmitterType: typeof ParticleEmitterType;
   ParticleType: typeof ParticleType;
   PotionType: typeof PotionType;
@@ -8329,7 +8441,6 @@ export interface SdkExports {
   FeatType: typeof FeatType;
   BestiaryType: typeof BestiaryType;
   GoalType: typeof GoalType;
-  HighlightType: typeof HighlightType;
   StatType: typeof StatType;
   TradeSetType: typeof TradeSetType;
   WeatherType: typeof WeatherType;
@@ -8350,6 +8461,15 @@ export interface SdkExports {
   literal: typeof literal;
   text: typeof text;
   seededRandom: typeof seededRandom;
+  bodyFrame: typeof bodyFrame;
+  hasDown: typeof hasDown;
+  newFrame: typeof newFrame;
+  newGravitySample: typeof newGravitySample;
+  setGravityField: typeof setGravityField;
+  worldPos: typeof worldPos;
+  swim: typeof swim;
+  defineStructure: typeof defineStructure;
+  optionalBlock: typeof optionalBlock;
 }
 declare global {
   // eslint-disable-next-line no-var

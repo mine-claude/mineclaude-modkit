@@ -1,5 +1,9 @@
 # Mudanças do modkit
 
+## 0.3.0 — 2026-12-20
+
+- Saem as salas, partidas e áreas solo (Room*, Solo*, MatchWonEvent, ClientReceiveVoteEvent): o jogo agora é o jogo base mais o SDK. Entram: luzes dinâmicas genéricas (heldLight em item; light em mob, projétil e partícula; dynamicLight em bloco e por estado; ctx.render.lights com add, attach e flash), chama viva nos modelos (quad com fire: flame | glow | spark), plantas de estrutura tipadas e com lógica (BlueprintsApi, PlanContext, StructureDefinition, StampOptions), lugares com entrada e saída (PlacesApi), habilidades e talentos (AbilitiesApi, TalentBranchDef), cardumes que nadam (Swim*), gravidade e corpos celestes (GravitySample, BodyFrame).
+
 ## 0.2.7 — 2026-12-01
 
 - Liquidos por quantidade (world.liquidAt/addLiquid/takeLiquid, fluido com puddle e viscosity), interface por ancoras (ctx.ui.gui.anchored e place), mapa (ctx.client.surfaceAt, surfaceArea, worldKey; topBlock com liquid e floor; player com color), menus em pixel com onDrag e onRelease
