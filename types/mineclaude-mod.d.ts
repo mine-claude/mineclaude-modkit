@@ -1677,6 +1677,11 @@ export interface BlockProps {
    * assada (`light`) não tem. Num estado (`states.variants[].props`) cada estado leva o seu. Veja docs/dynamic-lights.md.
    */
   dynamicLight?: LightSource | false;
+  /**
+   * MÓVEL (`docs/furniture.md`): o que o motor faz com a peça — assentos, guardar no bloco-âncora, abrir, acender.
+   * Escrito por `ctx.blocks.furniture`; à mão só em casos raros.
+   */
+  furniture?: FurnitureInfo;
   shape?: ('cube' | 'slab' | 'stairs' | 'torch' | 'panel' | 'cross' | 'fence' | 'gate') | any /* tipo aberto: aceita a forma declarada acima ou uma equivalente */;
   top?: number;
   replaceable?: boolean;
@@ -4443,6 +4448,44 @@ export interface RegistryListApi<D> {
   list(): FullName[];
   find(pred: (definition: D, name: FullName) => boolean): FullName[];
 }
+/** Um modelo de móvel: o formato de `model` dos blocos, em pixels da pegada (0..16·size em cada eixo). */
+export type FurnitureModel = BlockModel;
+/** Uma caixa em pixels da pegada: [x0, y0, z0, x1, y1, z1]. */
+export type FurnitureBox = [number, number, number, number, number, number];
+/** A declaração de um móvel (`ctx.blocks.furniture`). Os demais campos de bloco (hardness, tool, footstep...) passam direto. */
+export interface FurnitureDecl extends Omit<BlockProps, 'model' | 'light' | 'structure' | 'states' | 'geometry' | 'inventory' | 'survival' | 'furniture' | 'interactive' | 'onInteract' | 'placement'> {
+  /** Células [x, y, z], 1 a 4 em cada eixo, até 16 no total. A frente do desenho é o norte (−z). Padrão [1, 1, 1]. */
+  size?: [number, number, number];
+  /** O desenho inteiro sobre a pegada (o motor corta por célula). Ou `cells`. */
+  model?: FurnitureModel;
+  /** Um modelo por célula ('x,y,z' → modelo em 0..16 da célula). Ou `model`. */
+  cells?: Record<string, FurnitureModel>;
+  /** 'auto' (padrão: as caixas do desenho) ou caixas em pixels da pegada. */
+  collision?: 'auto' | FurnitureBox[];
+  /** 4 (padrão) ou 8 (só peça de uma célula: as diagonais viram quads livres). */
+  rotations?: 4 | 8;
+  /** 'player' (padrão: a frente vira para quem põe) ou 'away' (vira para onde a pessoa olha, como as escadas). */
+  face?: 'player' | 'away';
+  /** 'floor' (padrão: cai sem chão embaixo) ou 'none'. */
+  support?: 'floor' | 'none';
+  /** Até 8 assentos: `at` em pixels da pegada (o ponto onde o quadril pousa); `facing` para onde a pessoa sentada olha (padrão 'n', a frente). */
+  seats?: Array<{ at: [number, number, number]; facing?: 'n' | 'e' | 's' | 'w' }>;
+  /** Guarda itens (tela de baú), no bloco-âncora. */
+  storage?: { slots: number };
+  /** O desenho aberto. Com `storage`, abre enquanto a tela está aberta; sem, o clique alterna. */
+  open?: { model?: FurnitureModel; cells?: Record<string, FurnitureModel>; collision?: 'auto' | FurnitureBox[] };
+  /** Acende: nível 1..14, o desenho aceso (opcional), aceso ao pôr (`on`, padrão true). O clique alterna. */
+  light?: { level: number; model?: FurnitureModel; cells?: Record<string, FurnitureModel>; on?: boolean };
+}
+/** O campo `furniture` de um bloco (escrito pelo motor). */
+export interface FurnitureInfo {
+  size: [number, number, number];
+  anchor: [number, number, number];
+  seats: Array<{ at: [number, number, number]; yaw: 0 | 90 | 180 | 270 }>;
+  storage?: true;
+  open?: 'view' | 'click';
+  lit?: true;
+}
 export interface BlocksApi extends RegistryListApi<BlockDefinition> {
   /** Muda um bloco de qualquer mod ou do jogo base (nome completo ou `#tag`): patch parcial, ou função que recebe uma cópia do descritor e devolve o novo. Só em entrada `main`; o resultado passa pela validação do registro. */
   modify(target: FullName | `#${string}`, change: BlockPatch | ((block: BlockProps, info: ModifyInfo) => BlockProps | void), opts?: ModifyOptions): void;
@@ -4458,6 +4501,12 @@ export interface BlocksApi extends RegistryListApi<BlockDefinition> {
   renamedFrom(oldName: FullName, path: string): FullName;
   /** `path` `[a-z0-9_]+` sem `:`; o nome completo é `<id>:<path>`. Cria também o item que coloca o bloco. Devolve o objeto do bloco (`registryName` é o nome completo); `String(bloco)` também dá o nome completo, e o objeto vale onde uma receita pede nome (`in: [[pedra, 1]]`). */
   register(path: string, props: BlockProps | BlockType): BlockDefinition;
+  /**
+   * Um MÓVEL (`docs/furniture.md`): uma declaração só, de 1 a 16 células. O motor corta o modelo por célula, monta a
+   * estrutura (põe todas as partes, quebra todas juntas, um item só), gira em 4 direções (8 numa peça de uma célula),
+   * calcula a colisão e liga os assentos, o guardar, o abrir e o acender.
+   */
+  furniture(path: string, decl: FurnitureDecl): BlockDefinition;
   /** Só no navegador (no servidor lança): dados do bloco em x, y, z que o servidor mandou (`data.client` + padrões), cópia; `null` se o bloco não declara `data.client` ou não está carregado. */
   dataAt(x: number, y: number, z: number): Record<string, number | boolean | string> | null;
 }

@@ -1,5 +1,9 @@
 # Mudanças do modkit
 
+## 0.3.1 — 2026-12-20
+
+- Entram os móveis: ctx.blocks.furniture registra peças de várias células (até 4 por eixo), cortadas por célula, com giro, assentos para sentar, guardar itens no bloco-âncora, portas que abrem em uso e luz que acende com um clique (FurnitureInfo no bloco). Protocolo 122.
+
 ## 0.3.0 — 2026-12-20
 
 - Saem as salas, partidas e áreas solo (Room*, Solo*, MatchWonEvent, ClientReceiveVoteEvent): o jogo agora é o jogo base mais o SDK. Entram: luzes dinâmicas genéricas (heldLight em item; light em mob, projétil e partícula; dynamicLight em bloco e por estado; ctx.render.lights com add, attach e flash), chama viva nos modelos (quad com fire: flame | glow | spark), plantas de estrutura tipadas e com lógica (BlueprintsApi, PlanContext, StructureDefinition, StampOptions), lugares com entrada e saída (PlacesApi), habilidades e talentos (AbilitiesApi, TalentBranchDef), cardumes que nadam (Swim*), gravidade e corpos celestes (GravitySample, BodyFrame).
