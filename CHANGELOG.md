@@ -1,5 +1,9 @@
 # Mudanças do modkit
 
+## 0.4.0 — 2026-12-22
+
+- Entram: zonas de som (server.addSoundZone em caixa, esfera ou área), portais sem emenda (ctx.portals), vistas remotas (ctx.views), teleporte que mantém o movimento, kit de máquinas com tempo (Processor), telas declaradas com widgets, slots fantasma e abas, cabeçalho/rodapé padrão na GUI, receitas por tag de material, bestiário do jogador e gameNow no cliente.
+
 ## 0.3.1 — 2026-12-20
 
 - Entram os móveis: ctx.blocks.furniture registra peças de várias células (até 4 por eixo), cortadas por célula, com giro, assentos para sentar, guardar itens no bloco-âncora, portas que abrem em uso e luz que acende com um clique (FurnitureInfo no bloco). Protocolo 122.
