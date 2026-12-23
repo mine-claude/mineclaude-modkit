@@ -1,5 +1,9 @@
 # Mudanças do modkit
 
+## 0.5.0 — 2026-12-23
+
+- Ecologia e criação de mobs, detalhe de superfície e rastros, trilha com climas, itens e mobs no chão, conjuntos de blocos desenhados e demais APIs das máquinas
+
 ## 0.4.0 — 2026-12-22
 
 - Entram: zonas de som (server.addSoundZone em caixa, esfera ou área), portais sem emenda (ctx.portals), vistas remotas (ctx.views), teleporte que mantém o movimento, kit de máquinas com tempo (Processor), telas declaradas com widgets, slots fantasma e abas, cabeçalho/rodapé padrão na GUI, receitas por tag de material, bestiário do jogador e gameNow no cliente.

@@ -591,6 +591,14 @@ export interface WorldApi {
   ignite(pos: Pos, player?: PlayerApi | null): IgniteResult;
   /** Solta item no chão; `n` de 1 a 2304 (padrão 1). */
   dropItem(pos: Pos, name: ItemName, n?: number): void;
+  /** As pilhas SIMPLES (sem durabilidade nem componentes) no chão dentro da caixa `min`..`max`. `id` identifica a pilha para `takeItemDrop`. */
+  itemDrops(min: Pos, max: Pos): { id: number; item: string; amount: number; pos: { x: number; y: number; z: number } }[];
+  /** Tira exatamente `n` itens da pilha `id` do chão (`true`) ou não muda nada (`false`: ela sumiu ou tem menos). Quem chama já tem lugar para eles. */
+  takeItemDrop(id: number, n?: number): boolean;
+  /** Os mobs com os pés dentro da caixa `min`..`max` e que a física move (ficam de fora os `npc` e os sem peso). `id` identifica o mob para `pushMob`. */
+  mobsIn(min: Pos, max: Pos): { id: number; name: string | null; pos: { x: number; y: number; z: number }; onGround: boolean }[];
+  /** Soma (x, y, z) blocos/s à velocidade do mob `id` (cada um até 40 em módulo). `false` se ele não existe mais. */
+  pushMob(id: number, x: number, y: number, z: number): boolean;
   /** Cria um mob registrado ('mod:chave') no chão perto de `pos`; devolve as informações dele ou null. */
   spawnMob(pos: Pos, name: string): MobInfo | null;
   /** Sorteia uma tabela de loot ('mod:nome') e devolve o resultado sem entregar nada. */
@@ -1505,7 +1513,7 @@ export interface BreakHookEvent extends BaseEvent { readonly random: BlockRandom
 /** Ganchos rodam só no servidor. `return true` = "tratei" (o jogo para ali). Erro conta como "não tratei". */
 export type ContactEntity =
   | { readonly kind: 'player'; readonly id: number; readonly pos: Pos }
-  | { readonly kind: 'mob'; readonly id: number; readonly name: FullName | null; readonly hp: number; readonly pos: Pos }
+  | { readonly kind: 'mob'; readonly id: number; readonly name: FullName | null; readonly hp: number; readonly pos: Pos; /** Hurts the mob through its own rules (like `e.mob.damage`). */ damage(amount: number): void; /** Shoves it (like `e.mob.push`). */ push(x: number, y: number, z: number): void }
   | { readonly kind: 'item'; readonly id: number; readonly item: FullName; readonly n: number; readonly pos: Pos };
 /** `player` is null when the entity is a mob or a dropped item. */
 export interface ContactHookEvent extends Omit<HookEvent, 'player'> { readonly player: PlayerApi | null; readonly entity: ContactEntity }
@@ -1867,8 +1875,12 @@ export interface BlockProps {
    * one of `connections.classes` (or `'on'`/`'none'`).
    */
   canConnect?(e: BlockConnectEvent): boolean | string;
-  /** Declarative multi-cell structure. Requires a part enum with the anchor as default. */
-  structure?: ({ property: string; facing?: string; parts: Array<{ value: string; offset: [number, number, number] }> }) | any /* tipo aberto: aceita a forma declarada acima ou uma equivalente */;
+  /**
+   * Declarative multi-cell structure. Requires a part enum with the anchor as default.
+   * `single`: one MORE value of the part enum, naming a complete one-cell form (a block saved before it grew: it belongs
+   * to no group, is never cleaned up and drops the item). `item: 'whole'` draws every part in the item icon.
+   */
+  structure?: ({ property: string; facing?: string; single?: string; item?: 'whole' | 'anchor'; parts: Array<{ value: string; offset: [number, number, number] }> }) | any /* tipo aberto: aceita a forma declarada acima ou uma equivalente */;
   states?: (BlockStateDeclaration) | any /* tipo aberto: aceita a forma declarada acima ou uma equivalente */;
   /**
    * Player placement policy; support is checked at placement, not a survival tick.
@@ -1943,6 +1955,32 @@ export interface BlockProps {
    * `{ strength?, faces? }`: that strength, only on the tiles of those faces (`['side']`: a sapling's leaf card, not its bark).
    */
   sway?: boolean | number | { strength?: number; faces?: string[] };
+  /**
+   * How the MATERIAL of a full cube is drawn beyond its flat tile. Purely visual: the block stays the cube it always
+   * was (collision, light, save). `variation` 0..1 drifts tone and hue over the world position (no visible tile
+   * repeat); `relief` paints per-texel `grain`, wind `ripples` or soft `mounds` with `strength` 0..1; `sparkle` 0..1
+   * adds glints; `faces` restricts those three to the tiles of some faces. `cover` stands thin cards on the exposed top
+   * (blades of grass) or lays them on it (`flat`: pebbles, shells); `skirt` hangs a ragged card over each exposed
+   * side; `fringe` spills a ragged flat card onto a neighbour of another material (the higher `rank` covers the
+   * lower); `bank` leans a slope of the material against each exposed side whose foot is one block down (a drift: steps read as a slope); `tracks` keeps the footprints of whoever walks on it for `fade` game seconds. The shader part runs on the
+   * shaded graphics presets, the geometry near the camera only, and the player can turn it all off (Options →
+   * Graphics → Surface detail). See docs/sdk-block-surface.md.
+   */
+  surface?: {
+    variation?: number;
+    relief?: 'none' | 'grain' | 'ripples' | 'mounds';
+    strength?: number;
+    sparkle?: number;
+    faces?: string[];
+    cover?: {
+      tiles: string[]; density?: number; chance?: number; height?: [number, number]; width?: number; lean?: number; spill?: number; sway?: number; flat?: boolean; tinted?: boolean;
+      extras?: Array<{ tile: string; chance?: number; height?: [number, number]; width?: number; flat?: boolean; tinted?: boolean }>;
+    };
+    skirt?: { tile: string; depth?: number; tinted?: boolean };
+    fringe?: { tile: string; reach?: number; rank?: number; tinted?: boolean };
+    bank?: { tile: string; run?: number; tinted?: boolean };
+    tracks?: { fade?: number; erase?: 'none' | 'wind' | 'snow'; depth?: number };
+  };
   /**
    * The cell holds this block AND a source of the named fluid (full name, `'mineclaude:water'`): a coral on the sea
    * floor, a reed in a pond. Bodies swim and breathe the fluid there, the mesher draws the fluid around the shape, the
@@ -3665,17 +3703,17 @@ export declare class Slot {
   /** Só sai item (resultado de uma máquina): nada entra pelo clique. */
   outputOnly: boolean;
   label: string | TranslatableText | null;
-  constructor(source?: Slot['source'], index?: number, x?: number, y?: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label'>>);
+  constructor(source?: Slot['source'], index?: number, x?: number, y?: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label' | 'tab'>>);
   canInsert(stack: ScreenStack, player: PlayerApi): boolean;
   canTake(player: PlayerApi): boolean;
-  static block(index: number, x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label'>>): Slot;
-  static item(index: number, x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label'>>): Slot;
-  static temp(index: number, x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label'>>): Slot;
-  static player(index: number, x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label'>>): Slot;
-  static armor(index: number, x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label'>>): Slot;
-  static offhand(x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label'>>): Slot;
+  static block(index: number, x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label' | 'tab'>>): Slot;
+  static item(index: number, x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label' | 'tab'>>): Slot;
+  static temp(index: number, x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label' | 'tab'>>): Slot;
+  static player(index: number, x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label' | 'tab'>>): Slot;
+  static armor(index: number, x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label' | 'tab'>>): Slot;
+  static offhand(x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label' | 'tab'>>): Slot;
   /** Slot de SAÍDA do inventário do bloco: a máquina põe o resultado, o jogador só tira. */
-  static output(index: number, x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label'>> & { tab?: string }): Slot;
+  static output(index: number, x: number, y: number, rules?: Partial<Pick<Slot, 'maxCount' | 'outputOnly' | 'label' | 'tab'>>): Slot;
   /** Slot FANTASMA (filtro, molde de receita): guarda a figura de um item, nunca o item. Clique com item na mão marca (o item fica na mão); com a mão vazia, limpa. `index` 0..63 na lista de fantasmas da tela (`readGhosts` / `onGhostChange`). */
   static ghost(index: number, x: number, y: number, rules?: { label?: string; tab?: string }): Slot;
 }
@@ -4033,7 +4071,7 @@ export interface NpcTypeDef {
 /** `ctx.npcs.lib`: the pure helpers behind the base NPCs (docs/guia-de-mods.md §44). Signatures are loose on purpose: they mirror o motor de NPCs: *. */
 export interface NpcLib {
   /** cell kinds the path finder reads: OPEN 0, SOLID 1, DOOR 2, LIQUID 3, HARM 4, CLIMB 5 */
-  readonly CELL: { readonly OPEN: number; readonly SOLID: number; readonly DOOR: number; readonly LIQUID: number; readonly HARM: number; readonly CLIMB: number };
+  readonly CELL: { readonly OPEN: number; readonly SOLID: number; readonly DOOR: number; readonly LIQUID: number; readonly HARM: number; readonly CLIMB: number; /** Cerca, muro ou portão fechado (`collisionHeight` maior que 1): o andador nunca entra, nunca pisa em cima. */ readonly BARRIER: number };
   walkTo(...args: any[]): any;
   refusal(...args: any[]): any;
   interrupt(...args: any[]): any;
@@ -4357,6 +4395,13 @@ export interface MobRenderKit {
   part(w: number, h: number, d: number, color: number, x: number, y: number, z: number, pivotTop?: boolean): any;
   nameTag(text: string, color: string): any;
   tr(key: string, vals?: Record<string, string | number>): string;
+  /**
+   * Um conjunto de estados de bloco (`[x, y, z, stateId]`, o id de `ctx.blocks.stateId`) como UM objeto, cada bloco com o
+   * seu modelo ou o seu cubo, em unidades de bloco do modelo: para um mob que É feito de blocos (uma estrutura móvel).
+   * Faces entre dois cubos cheios não são criadas. `null` antes do atlas existir ou se nada puder ser desenhado.
+   * Quem pede descarta: `objeto.userData.dispose()`.
+   */
+  blockStructure(cells: ReadonlyArray<readonly [number, number, number, number]>): any | null;
   /** O renderer que este embrulhou (o do jogo base, ou o de outro mod), ou null. */
   previous?: { build(): any; flags(m: any, state: any): void; animate(m: any, frame: MobRenderFrame): void } | null;
 }
@@ -4366,6 +4411,8 @@ export interface ItemModelDef {
   build(kit: ItemModelKit): any;
   /** A cada quadro enquanto o objeto está na tela (mão, chão, display). */
   animate?(object: any, frame: ItemModelFrame, kit: ItemModelKit): void;
+  /** Num item de BLOCO cujo bloco declara `model`, o modelo do bloco vale. Com `true`, vale este (um carretel para um fio, a miniatura de uma máquina de várias células). */
+  overBlockModel?: boolean;
 }
 export interface ItemModelKit {
   THREE: any;
@@ -4422,6 +4469,7 @@ export interface SkyState {
   bodyOpacity: number;
   /** Vetor unitário até o sol (ctx.client.sun()). */ sun: { x: number; y: number; z: number };
   /** Força 0..1 de cada clima ativo, por nome completo. */ weather: Readonly<Record<string, number>>;
+  /** O RELEVO DA REGIÃO no olho: o y que o terreno em volta alcança (o pico mais alto das células de 256 vizinhas), função pura e suave do gerador e de (x, z), igual para todo jogador; `null` sem gerador ou enquanto as primeiras células são calculadas. As nuvens do jogo ficam acima dele. */ readonly relief?: number | null;
 }
 export interface SkyBody {
   id: string; size: number; /** Cor lisa '#rrggbb' ou número. */ color?: string | number;
@@ -4816,11 +4864,13 @@ export type PotionPatch = { [K in PotionModifiableField]?: PotionDesc[K] | undef
 /** Uma partícula é aparência e movimento: tudo modificável. Fora: a identidade (a mensagem `ptc` leva o id), o `role` (a pergunta do motor, tomada uma vez) e o `fromBlock` (é a FORMA da rajada, que quem chama já escreveu). */
 export type ParticleModifiableField = 'colors' | 'sprites' | 'size' | 'life' | 'gravity' | 'speed' | 'spread' | 'rise' | 'shrink' | 'drag' | 'collide' | 'bounce' | 'burst' | 'blend' | 'onTick' | 'light';
 export type ParticlePatch = { [K in ParticleModifiableField]?: ParticleDesc[K] | undefined };
-/** Som de `synth`: as `layers`. Som de arquivo: `category` e `loop`. Fora: o arquivo (fica na pasta de quem é dono) e o `sha256`. */
-export type SoundModifiableField = 'layers' | 'category' | 'loop';
+/** Os climas da trilha do jogo (`moods` de um som de música): de dia e de noite na superfície, bem abaixo dela, com a cabeça debaixo d'água, muito acima do nível do mar e a tela de entrada. Quem decide o clima é o motor; as faixas são conteúdo. */
+export type MusicMood = 'day' | 'night' | 'deep' | 'underwater' | 'heights' | 'title';
+/** Som de `synth`: as `layers`. Som de arquivo: `category`, `loop` e `moods` (`moods: []` tira a faixa da trilha do jogo). Fora: o arquivo (fica na pasta de quem é dono) e o `sha256`. */
+export type SoundModifiableField = 'layers' | 'category' | 'loop' | 'moods';
 /** O que o jogo guarda de um som de mod (o que `ctx.sounds.modify` entrega à função): `layers` num som de `synth`; `file` (+ `sha256`, `category`, `loop`) num de arquivo (um objeto só, com os campos do outro tipo ausentes). */
-export interface SoundDesc { /** Só em som de `synth`. */ layers?: SoundLayer[]; /** Só em som de arquivo. */ file?: string; sha256?: string; category?: 'sfx' | 'music' | 'ambient'; loop?: boolean }
-export type SoundPatch = { layers?: SoundLayer[]; category?: 'sfx' | 'music' | 'ambient'; loop?: boolean };
+export interface SoundDesc { /** Só em som de `synth`. */ layers?: SoundLayer[]; /** Só em som de arquivo. */ file?: string; sha256?: string; category?: 'sfx' | 'music' | 'ambient'; loop?: boolean; moods?: MusicMood[] }
+export type SoundPatch = { layers?: SoundLayer[]; category?: 'sfx' | 'music' | 'ambient'; loop?: boolean; moods?: MusicMood[] };
 /** Um fluido pode mudar o que FAZ. Fora: os blocos (`adopt`, `flowDistance`), o balde, a textura e o `light` (é dos blocos). */
 export type FluidHookName = 'onEntityInside' | 'onTick' | 'onMeet';
 export type FluidModifiableField = 'name' | 'tickRate' | 'infinite' | 'viscosity' | 'swimmable' | 'drowns' | 'damage' | 'ignites' | 'fog' | 'render' | 'fillSound' | 'emptySound' | 'temperature' | 'gaseous' | FluidHookName;
@@ -4965,6 +5015,8 @@ export interface MobDesc {
   group?: string | false;
   halfW: number; // 0.2..1.5
   height: number; // 0.3..3
+  /** The marks it leaves walking on a block whose `surface.tracks` takes them (sand, snow): the shape of each mark. Absent = 'paws'; 'none' leaves nothing. Drawn by each browser, never saved (docs/sdk-block-surface.md). */
+  tracks?: 'feet' | 'paws' | 'hooves' | 'drag' | 'none';
   /**
    * O que o mob É. `'npc'` (parado, não apanha de nada, não conta nos tetos de nascimento) e `'boss'` (hostil que
    * também passa pelo caminho de chefe do motor: acorda com alguém na sala, fica presa nela, não é levantado por um
@@ -5007,6 +5059,12 @@ export interface MobDesc {
   onDeath?(e: MobHookDeathEvent): void;
   /** Criação como vaca/ovelha: segue quem segura `food`, dois alimentados fazem um filhote que cresce em `growMs` (1000..3600000; padrão 10 min). */
   breed?: { food: string; growMs?: number; cooldownMs?: number };
+  /**
+   * The kind's place in the ECOSYSTEM (docs/sdk-ecology.md): what it eats, how long a meal lasts and how it breeds by
+   * itself in the wild. Run by the engine once a second, only while the world's ecosystem is on. Independent of
+   * `breed` (a player's food): a kind may have both.
+   */
+  ecology?: MobEcology;
   /** `true`: o mob é salvo com o mundo (posição, vida e os anexos `persistent`) e volta quando o servidor sobe; sem isso um mob de mod some no reinício. Só em mob de mod, e não combina com `breed`/`tame`/`mount` (esses vão no rebanho). Tetos: 200 salvos por mod e 16 por mod por chunk (o excedente não é salvo e some por distância). Tipo removido do jogo: o mob salvo é descartado no boot, com log. */
   persistent?: boolean;
   /** Doma como o cachorro: `item` na mão + clique direito, chance 0..1 (> 0); domado segue o dono e senta/levanta no clique dele. */
@@ -5074,7 +5132,33 @@ export interface MobMountEvent { readonly mob: MobInfo; readonly player: PlayerA
 /** O mob nos ganchos `onHit`/`onDeath` (cópia; mudar não altera o mob). */
 export interface MobControlEvent { readonly mob: MobInfo; readonly rider: unknown; readonly input: { forward: number; strafe: number; jump: boolean; yaw: number }; readonly velocity: { x: number; y: number; z: number }; yaw: number; readonly onGround: boolean; readonly dt: number; world: WorldApi; server: ServerApi }
 export interface MobTravelEvent { readonly mob: MobInfo; readonly velocity: { x: number; y: number; z: number }; readonly onGround: boolean; readonly dt: number; world: WorldApi; server: ServerApi }
-export interface MobInfo { readonly name: FullName; readonly id: number; readonly hp: number; /** Vida ao vivo, maxima e se morreu. */ readonly health: number; readonly maxHealth: number; readonly dead: boolean; /** Dano pelas regras do mob (sem direcao), cura, velocidade e impulso. */ damage(n: number): void; heal(n: number): void; readonly velocity: Pos; setVelocity(v: Pos): void; push(x: number, y: number, z: number): void; readonly pos: Pos; /** Só servidor: objeto do mod guardado por mob (some com o mob; acima de 2048 caracteres de JSON é esvaziado). */ readonly data: Record<string, unknown>; /** Só servidor: põe o mob ali na hora (célula livre sobre chão), parado; devolve se foi. */ teleport(x: number, y: number, z: number): boolean; /** Criação, guardada pelo jogo: é filhote; está "pronto"; ms até poder cruzar de novo. */ readonly baby: boolean; readonly inLove: boolean; readonly restMs: number; /** Só servidor: por que esse jogador não pode deixá-lo "pronto" agora (os tetos de rebanho do servidor), ou null. */ canLove(player: PlayerApi): string | null; /** Só servidor: fica "pronto" por `ms` (0..3600000), alimentado por esse jogador (vira dele se era selvagem; corações para quem está perto). */ love(player: PlayerApi, ms: number): void; /** Só servidor: um filhote com `other` (os dois prontos), se os tetos do servidor deixam; devolve se nasceu. */ breedWith(other: MobInfo, opts?: { growMs?: number; cooldownMs?: number }): boolean; /** O mundo o fez à prova de sol (mob de partida; nascido onde o dia não é trégua). */ readonly sunProof: boolean; /** Só servidor: tira `amount` de vida sem golpe (sem empurrão, susto nem drops): a queimadura do sol; em zero, some em chamas. */ burn(amount: number): void; /** Só servidor: o mob vira desse jogador (domar), se os tetos de rebanho do servidor deixam; devolve se virou. */ tameBy(player: PlayerApi): boolean; /** Montaria: quem está em cima (o id de sessão dele), ou null. */ readonly rider: number | null; /** Montaria: tem a sela posta (o motor guarda a marca; QUANDO ela entra é regra do tipo). */ readonly saddled: boolean; /** Só servidor (montaria): põe ou tira a sela; devolve como ficou. */ setSaddle(on: boolean): boolean; /** Só servidor (montaria): o jogador sobe em cima pelo mecanismo do motor. null = montou (ou morreu da queda no caminho); senão um MOTIVO do motor ('no_room', 'gone'), não uma frase. */ mountBy(player: PlayerApi): string | null; /** Só servidor (montaria): põe o cavaleiro no chão ao lado; false se não havia ninguém. */ dismount(): boolean; /** Só servidor (montaria): empina por `ms` (0..10000; o navegador desenha). */ rear(ms: number): void;/** Para onde ele aponta, em radianos (o motor sorteia um rumo quando o mob nasce e o vira para onde ele anda). */ readonly yaw: number; /** Só servidor: vira o mob para esse rumo (radianos). Um VEÍCULO parado não anda, então é assim que a nave posta fica com o rumo que você quer. */ setYaw(yaw: number): void; /** Só servidor (montaria): a queda recomeça daqui — uma aeronave com motor ligado não está caindo, por alto que esteja. Sem isto o motor cobra a altura inteira do mob E do piloto quando ele pousa; o dano de um pouso ruim é do veículo (a velocidade do impacto). */ resetFall(): void;/** O grupo em que nasceu (os nascidos juntos têm o mesmo número), ou null. */ readonly group: number | null; /** A caixa em que o mundo prende o mob (o chefe na sala dele, o mob de partida na arena), ou null: x0 <= x < x1, y0 <= y < y1, z0 <= z < z1. */ readonly bounds: { readonly x0: number; readonly y0: number; readonly z0: number; readonly x1: number; readonly y1: number; readonly z1: number } | null; /** Levou um golpe e ainda está com medo (o jogo guarda o susto: 4 s, só para quem não é hostil nem neutro). */ readonly fleeing: boolean; /** O alvo fixo que o mundo deu ao mob, ou null. */ readonly goal: { readonly x: number; readonly y: number; readonly z: number; readonly near: number | null } | null; 
+/** How a kind breeds by itself in the wild (MobEcology.breed). Times in game ms. */
+export interface MobEcologyBreed {
+  /** It only breeds this well fed, 0..1 (default 0.6). */ minSatiety?: number;
+  /** What a litter costs each parent, in satiety (default 0.3). */ cost?: number;
+  /** Each parent rests this long (default 480000). */ cooldownMs?: number;
+  /** The young grows up in this long (default 600000). */ growMs?: number;
+  /** The mate has to be this near, in blocks (default 5). */ dist?: number;
+  /** No more than `max` of the kind may live within `radius` blocks: the land's room for it (defaults 24 and 6). */ radius?: number; max?: number;
+  /** How many are born at once, [min, max], 1..4 (default [1, 1]). */ litter?: [number, number];
+}
+/** The `ecology` of a mob kind: hunger, diet, hunting and wild breeding (docs/sdk-ecology.md). Times in game ms. */
+export interface MobEcology {
+  /** A full belly is empty after this long (default 480000). */ hungerMs?: number;
+  /** The blocks it eats: full block name -> what is left in the cell (a full block name), or null when the block stays (a nibble). Only natural blocks, outside protected areas; what it takes grows back. */
+  plants?: Record<string, string | null>;
+  /** The mobs it hunts when hungry (full names). Never somebody's animal, a young one, or the last `refuge` of a kind around. */
+  prey?: string[];
+  /** Satiety a bite of a plant gives (default 0.25) and a kill (default 1). */ bite?: number; meal?: number;
+  /** What it ate from the land is back after this long (default 300000). */ regrowMs?: number;
+  /** It looks for food under this satiety (default 0.6). */ hungryBelow?: number;
+  /** How far it notices a hunter rushing it, in blocks (default 0: it does not). */ wary?: number;
+  /** The last `refuge` of its kind around are not hunted (default 2). */ refuge?: number;
+  /** A kill also feeds its own kind within this many blocks: a pack eats together (default 0). */ share?: number;
+  /** Wild, empty and with no player near for this long: it leaves (default 360000; 0: never). */ starveMs?: number;
+  /** How it breeds by itself; omitted: it does not. */ breed?: MobEcologyBreed;
+}
+export interface MobInfo { readonly name: FullName; readonly id: number; readonly hp: number; /** Vida ao vivo, maxima e se morreu. */ readonly health: number; readonly maxHealth: number; readonly dead: boolean; /** Dano pelas regras do mob (sem direcao), cura, velocidade e impulso. */ damage(n: number): void; heal(n: number): void; readonly velocity: Pos; setVelocity(v: Pos): void; push(x: number, y: number, z: number): void; readonly pos: Pos; /** Só servidor: objeto do mod guardado por mob (some com o mob; acima de 2048 caracteres de JSON é esvaziado). */ readonly data: Record<string, unknown>; /** Só servidor: põe o mob ali na hora (célula livre sobre chão), parado; devolve se foi. */ teleport(x: number, y: number, z: number): boolean; /** Criação, guardada pelo jogo: é filhote; está "pronto"; ms até poder cruzar de novo. */ readonly baby: boolean; readonly inLove: boolean; readonly restMs: number; /** Só servidor: por que esse jogador não pode deixá-lo "pronto" agora (os tetos de rebanho do servidor), ou null. */ canLove(player: PlayerApi): string | null; /** Só servidor: fica "pronto" por `ms` (0..3600000), alimentado por esse jogador (vira dele se era selvagem; corações para quem está perto). */ love(player: PlayerApi, ms: number): void; /** Só servidor: um filhote com `other` (os dois prontos), se os tetos do servidor deixam; devolve se nasceu. */ breedWith(other: MobInfo, opts?: { growMs?: number; cooldownMs?: number }): boolean; /** The ecosystem (a kind with `ecology`): how full it is, 0..1 (null with no `ecology` or with the ecosystem off), and whether it wants food. */ readonly satiety: number | null; readonly hungry: boolean; /** Server only: feeds it `amount` of a full belly (0..1, default 1); returns its satiety, or null with no `ecology`. */ eat(amount?: number): number | null; /** Server only: the nearest mob it may hunt now within `radius` blocks (up to 24, default 14), or null: hungry, a prey on its diet, never somebody's animal, a young one, or the last few of a kind around. */ findPrey(radius?: number): MobInfo | null; /** The size it inherited from its parents, a factor of its kind's body (1 for a mob nobody bred). */ readonly size: number; /** O mundo o fez à prova de sol (mob de partida; nascido onde o dia não é trégua). */ readonly sunProof: boolean; /** Só servidor: tira `amount` de vida sem golpe (sem empurrão, susto nem drops): a queimadura do sol; em zero, some em chamas. */ burn(amount: number): void; /** Só servidor: o mob vira desse jogador (domar), se os tetos de rebanho do servidor deixam; devolve se virou. */ tameBy(player: PlayerApi): boolean; /** Montaria: quem está em cima (o id de sessão dele), ou null. */ readonly rider: number | null; /** Montaria: tem a sela posta (o motor guarda a marca; QUANDO ela entra é regra do tipo). */ readonly saddled: boolean; /** Só servidor (montaria): põe ou tira a sela; devolve como ficou. */ setSaddle(on: boolean): boolean; /** Só servidor (montaria): o jogador sobe em cima pelo mecanismo do motor. null = montou (ou morreu da queda no caminho); senão um MOTIVO do motor ('no_room', 'gone'), não uma frase. */ mountBy(player: PlayerApi): string | null; /** Só servidor (montaria): põe o cavaleiro no chão ao lado; false se não havia ninguém. */ dismount(): boolean; /** Só servidor (montaria): empina por `ms` (0..10000; o navegador desenha). */ rear(ms: number): void;/** Para onde ele aponta, em radianos (o motor sorteia um rumo quando o mob nasce e o vira para onde ele anda). */ readonly yaw: number; /** Só servidor: vira o mob para esse rumo (radianos). Um VEÍCULO parado não anda, então é assim que a nave posta fica com o rumo que você quer. */ setYaw(yaw: number): void; /** Só servidor (montaria): a queda recomeça daqui — uma aeronave com motor ligado não está caindo, por alto que esteja. Sem isto o motor cobra a altura inteira do mob E do piloto quando ele pousa; o dano de um pouso ruim é do veículo (a velocidade do impacto). */ resetFall(): void;/** O grupo em que nasceu (os nascidos juntos têm o mesmo número), ou null. */ readonly group: number | null; /** A caixa em que o mundo prende o mob (o chefe na sala dele, o mob de partida na arena), ou null: x0 <= x < x1, y0 <= y < y1, z0 <= z < z1. */ readonly bounds: { readonly x0: number; readonly y0: number; readonly z0: number; readonly x1: number; readonly y1: number; readonly z1: number } | null; /** Levou um golpe e ainda está com medo (o jogo guarda o susto: 4 s, só para quem não é hostil nem neutro). */ readonly fleeing: boolean; /** O alvo fixo que o mundo deu ao mob, ou null. */ readonly goal: { readonly x: number; readonly y: number; readonly z: number; readonly near: number | null } | null; 
   /** Domado, dono (nome), sentado, e se o tipo segue o caminho de domar (o cachorro do jogo ou mob de mod com `tame`). */ readonly tame: boolean; readonly owner: string | null; /** A conta do dono (permanente), ou null (mundo antigo, até o dono aparecer). */ readonly ownerUuid: string | null; readonly sit: boolean; readonly tameable: boolean;
   /** Só servidor: por que esse jogador não pode domá-lo agora (os tetos do servidor: o rebanho, os animais dele, os bichos deste tipo na conta — `plural` é como a última fala os chama), ou null. */ tameRefusal(player: PlayerApi, plural?: string): string | null;
   /** Só servidor: esse jogador é o dono? Pela conta quando o mob a sabe, pelo nome nos mundos antigos (e então aprende a conta, e acompanha quem troca de nome). */ ownerIs(player: PlayerApi): boolean;
@@ -5701,7 +5785,8 @@ export interface SoundsApi {
   /** Som de arquivo da pasta do mod: `[a-z0-9_/]+.ogg|.mp3|.wav`, até 256 KB; devolve o nome completo. */
   /** file: a path inside the mod, relative to mod.json remote_base, or an https:// URL (server downloads it; MODLOADER_ALLOW_REMOTE=1). */
   /** `category`: 'sfx' (padrão, até 4 s e 256 KB), 'music' (`player.playMusic`) ou 'ambient' (`server.playAmbient`), estes até 10 min e 4 MB; `loop` só com music/ambient (padrão: ambient sim, music não). */
-  file(path: string, file: string, opts?: { sha256?: string; loop?: boolean; category?: 'sfx' | 'music' | 'ambient' }): string;
+  /** `moods` (só `category: 'music'`): a faixa entra na TRILHA do jogo e toca sozinha nesses climas, uma por vez, com silêncio entre elas, baixada só quando vai tocar (docs/sdk-audio.md). Sem `moods` ela só toca quando um mod pede. */
+  file(path: string, file: string, opts?: { sha256?: string; loop?: boolean; category?: 'sfx' | 'music' | 'ambient'; moods?: MusicMood | MusicMood[] }): string;
   /** Muda um som de qualquer mod: as `layers` de um som de `synth`, ou o canal (`category`, `loop`) de um de arquivo. O arquivo em si fica na pasta de quem é dono do som. */
   modify(target: FullName, change: SoundPatch | ((sound: SoundDesc, info: ModifyInfo) => SoundDesc | void), opts?: ModifyOptions): void;
   /** Só no navegador (som de interface); no servidor lança: use `e.player.playSound` / `e.server.playSound`. */
@@ -6866,6 +6951,8 @@ export interface SwimSchoolEnv {
   cx: number; cy: number; cz: number; hx?: number; hz?: number; mode?: string;
   threats?: ReadonlyArray<{ x: number; y: number; z: number }>; top?: number | null; floor?: number | null;
   water?: ((x: number, y: number, z: number) => boolean) | null; active?: number;
+  /** Multiplica os raios do cardume (padrão 1). */ scale?: number;
+  /** Troca campos da forma do modo atual. */ shape?: Partial<{ across: number; along: number; speed: number; mill: number; align: number }> | null;
 }
 export declare function argument(name: string, type: ArgumentTypeDescriptor | BuiltinArgumentType | (string & {})): CommandNode;
 /** Construtores de tipos de argumento (para `argument`). */
@@ -7903,6 +7990,12 @@ export interface RenderFrame {
    * camera may be anywhere inside that area, thousands of blocks away (docs/guia-de-mods.md "Remote views").
    */
   renderScene(camera: any, options?: { maxDistance?: number; view?: RemoteViewState }): void;
+  /**
+   * A set of block states (`[x, y, z, stateId]`, the id of `ctx.blocks.stateId`; at most 8192) as ONE Three.js object,
+   * each block with its own look. In the cells' own coordinates: the caller places it, adds it to `scene` and frees it
+   * (`object.userData.dispose()`). `null` when nothing of it can be drawn.
+   */
+  blockStructure(cells: ReadonlyArray<readonly [x: number, y: number, z: number, state: number]>): any | null;
 }
 export interface RenderPassInstance { render?(frame: RenderFrame): void; dispose?(): void }
 export interface RenderPassDesc {
@@ -8636,6 +8729,8 @@ export interface ClientView {
   mobs(): { id: number; type: string; x: number; y: number; z: number }[];
   players(): { name: string; color: string; x: number; y: number; z: number }[];
   daylight(): number;
+  /** A luz de uma célula pela régua do terreno: `sky` (1 a céu aberto) e `block` (a curva das tochas), os fatores que o mesher põe no vértice. `null` em chunk não carregado. */
+  lightAt(x: number, y: number, z: number): { sky: number; block: number } | null;
   /** Game time now (ms), as the server counts it (docs/game-clock.md): follows /tick advance and TIME_SCALE, stops with the ticks. Game durations read this, never Date.now(). 0 outside a session. */
   gameNow(): number;
   /** Vetor unitário apontando para o sol, que anda pelo céu (y < 0: abaixo do horizonte). */
